@@ -39,7 +39,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use syn::{
     Error, Ident, LitStr, Result, Token, braced, bracketed,
-    parse::{Parse, ParseStream},
+    parse::{Parse, ParseStream, discouraged::Speculative},
     parse_macro_input,
     punctuated::Punctuated,
 };
@@ -256,63 +256,103 @@ enum NestedValue {
     Array(Vec<NestedValue>),
 }
 
+/// Grammar shared by every "arbitrary nested value" type in this DSL -> NestedValue (fully
+/// generic values used for env, retry, build, etc.) and PluginConfigValue (the same
+/// grammar, plus one extra production for embedded Buildkite steps; see its doc comment).
+trait ValueGrammar: Sized {
+    fn from_string(s: String) -> Self;
+    fn from_int(i: i64) -> Self;
+    fn from_bool(b: bool) -> Self;
+    fn from_object(pairs: Vec<(String, Self)>) -> Self;
+    fn from_array(items: Vec<Self>) -> Self;
+    fn try_parse_extension(input: ParseStream) -> Result<Option<Self>> {
+        let _ = input;
+        Ok(None)
+    }
+}
+
+fn parse_value<T: ValueGrammar>(input: ParseStream) -> Result<T> {
+    if let Some(value) = T::try_parse_extension(input)? {
+        return Ok(value);
+    }
+    if input.peek(syn::token::Brace) {
+        let content;
+        braced!(content in input);
+        let mut pairs = Vec::new();
+        while !content.is_empty() {
+            let key = if content.peek(LitStr) {
+                let lit: LitStr = content.parse()?;
+                lit.value()
+            } else {
+                let ident: Ident = content.parse()?;
+                // Strip r# prefix for raw identifiers (e.g., r#if -> if)
+                strip_raw_ident(&ident.to_string()).to_string()
+            };
+            content.parse::<Token![:]>()?;
+            let value = parse_value::<T>(&content)?;
+            pairs.push((key, value));
+            if content.peek(Token![,]) {
+                content.parse::<Token![,]>()?;
+            }
+        }
+        Ok(T::from_object(pairs))
+    } else if input.peek(syn::token::Bracket) {
+        let content;
+        bracketed!(content in input);
+        let mut items = Vec::new();
+        while !content.is_empty() {
+            items.push(parse_value::<T>(&content)?);
+            if content.peek(Token![,]) {
+                content.parse::<Token![,]>()?;
+            }
+        }
+        Ok(T::from_array(items))
+    } else if input.peek(LitStr) {
+        let lit: LitStr = input.parse()?;
+        Ok(T::from_string(lit.value()))
+    } else if input.peek(syn::LitInt) {
+        let lit: syn::LitInt = input.parse()?;
+        Ok(T::from_int(lit.base10_parse()?))
+    } else if input.peek(syn::LitBool) {
+        let lit: syn::LitBool = input.parse()?;
+        Ok(T::from_bool(lit.value()))
+    } else if input.peek(Ident) {
+        let ident: Ident = input.parse()?;
+        match ident.to_string().as_str() {
+            "true" => Ok(T::from_bool(true)),
+            "false" => Ok(T::from_bool(false)),
+            other => Ok(T::from_string(other.to_string())),
+        }
+    } else {
+        Err(Error::new(
+            input.span(),
+            "expected value (string, number, bool, object, or array)",
+        ))
+    }
+}
+
+impl ValueGrammar for NestedValue {
+    fn from_string(s: String) -> Self {
+        NestedValue::String(s)
+    }
+    fn from_int(i: i64) -> Self {
+        NestedValue::Int(i)
+    }
+    fn from_bool(b: bool) -> Self {
+        NestedValue::Bool(b)
+    }
+    fn from_object(pairs: Vec<(String, Self)>) -> Self {
+        NestedValue::Object(pairs)
+    }
+    fn from_array(items: Vec<Self>) -> Self {
+        NestedValue::Array(items)
+    }
+}
+
 impl NestedValue {
     /// Parse a nested value from a ParseStream
     fn parse(input: ParseStream) -> Result<Self> {
-        if input.peek(syn::token::Brace) {
-            let content;
-            braced!(content in input);
-            let mut pairs = Vec::new();
-            while !content.is_empty() {
-                let key = if content.peek(LitStr) {
-                    let lit: LitStr = content.parse()?;
-                    lit.value()
-                } else {
-                    let ident: Ident = content.parse()?;
-                    // Strip r# prefix for raw identifiers (e.g., r#if -> if)
-                    strip_raw_ident(&ident.to_string()).to_string()
-                };
-                content.parse::<Token![:]>()?;
-                let value = NestedValue::parse(&content)?;
-                pairs.push((key, value));
-                if content.peek(Token![,]) {
-                    content.parse::<Token![,]>()?;
-                }
-            }
-            Ok(NestedValue::Object(pairs))
-        } else if input.peek(syn::token::Bracket) {
-            let content;
-            bracketed!(content in input);
-            let mut items = Vec::new();
-            while !content.is_empty() {
-                items.push(NestedValue::parse(&content)?);
-                if content.peek(Token![,]) {
-                    content.parse::<Token![,]>()?;
-                }
-            }
-            Ok(NestedValue::Array(items))
-        } else if input.peek(LitStr) {
-            let lit: LitStr = input.parse()?;
-            Ok(NestedValue::String(lit.value()))
-        } else if input.peek(syn::LitInt) {
-            let lit: syn::LitInt = input.parse()?;
-            Ok(NestedValue::Int(lit.base10_parse()?))
-        } else if input.peek(syn::LitBool) {
-            let lit: syn::LitBool = input.parse()?;
-            Ok(NestedValue::Bool(lit.value()))
-        } else if input.peek(Ident) {
-            let ident: Ident = input.parse()?;
-            match ident.to_string().as_str() {
-                "true" => Ok(NestedValue::Bool(true)),
-                "false" => Ok(NestedValue::Bool(false)),
-                other => Ok(NestedValue::String(other.to_string())),
-            }
-        } else {
-            Err(Error::new(
-                input.span(),
-                "expected value (string, number, bool, object, or array)",
-            ))
-        }
+        parse_value(input)
     }
 
     /// Convert to a serde_json::Value TokenStream
@@ -349,6 +389,113 @@ impl NestedValue {
                 quote! {
                     ::rust_buildkite::serde_json::Value::Array(vec![#(#item_tokens),*])
                 }
+            }
+        }
+    }
+}
+
+enum PluginConfigValue {
+    String(String),
+    Int(i64),
+    Bool(bool),
+    Object(Vec<(String, PluginConfigValue)>),
+    Array(Vec<PluginConfigValue>),
+    Step(Box<CommandStepDef>),
+}
+
+impl ValueGrammar for PluginConfigValue {
+    fn from_string(s: String) -> Self {
+        PluginConfigValue::String(s)
+    }
+    fn from_int(i: i64) -> Self {
+        PluginConfigValue::Int(i)
+    }
+    fn from_bool(b: bool) -> Self {
+        PluginConfigValue::Bool(b)
+    }
+    fn from_object(pairs: Vec<(String, Self)>) -> Self {
+        PluginConfigValue::Object(pairs)
+    }
+    fn from_array(items: Vec<Self>) -> Self {
+        PluginConfigValue::Array(items)
+    }
+
+    /// Tries to parse a non-empty { ... } as an embedded `CommandStepDef`.
+    /// If it does not fully match a command step, the input is left untouched and
+    /// parsed as a regular plugin config object.
+    fn try_parse_extension(input: ParseStream) -> Result<Option<Self>> {
+        if !input.peek(syn::token::Brace) {
+            return Ok(None);
+        }
+        let is_non_empty = {
+            let fork = input.fork();
+            let content;
+            braced!(content in fork);
+            !content.is_empty()
+        };
+        if !is_non_empty {
+            return Ok(None);
+        }
+        let fork = input.fork();
+        match StepDef::parse_command_object_literal(&fork, &[]) {
+            Ok(StepDef::Command(cmd_step_def)) if !cmd_step_def.commands.is_empty() => {
+                input.advance_to(&fork);
+                Ok(Some(PluginConfigValue::Step(Box::new(cmd_step_def))))
+            }
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
+}
+
+impl PluginConfigValue {
+    /// Parses a plugin config value using the shared value grammar.
+    fn parse(input: ParseStream) -> Result<Self> {
+        parse_value(input)
+    }
+
+    /// Converts the plugin config value to JSON tokens.
+    fn to_json_tokens(
+        &self,
+        default_plugins: &[NestedValue],
+        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))] bazel_config: BazelCodegenConfig,
+    ) -> TokenStream2 {
+        match self {
+            PluginConfigValue::String(s) => {
+                quote! { ::rust_buildkite::serde_json::Value::String(#s.to_string()) }
+            }
+            PluginConfigValue::Int(i) => {
+                quote! { ::rust_buildkite::serde_json::Value::Number(::rust_buildkite::serde_json::Number::from(#i)) }
+            }
+            PluginConfigValue::Bool(b) => {
+                quote! { ::rust_buildkite::serde_json::Value::Bool(#b) }
+            }
+            PluginConfigValue::Object(pairs) => {
+                let inserts: Vec<TokenStream2> = pairs
+                    .iter()
+                    .map(|(k, v)| {
+                        let value_tokens = v.to_json_tokens(default_plugins, bazel_config);
+                        quote! { __obj.insert(#k.to_string(), #value_tokens); }
+                    })
+                    .collect();
+                quote! {
+                    {
+                        let mut __obj = ::rust_buildkite::serde_json::Map::new();
+                        #(#inserts)*
+                        ::rust_buildkite::serde_json::Value::Object(__obj)
+                    }
+                }
+            }
+            PluginConfigValue::Array(items) => {
+                let item_tokens: Vec<TokenStream2> = items
+                    .iter()
+                    .map(|v| v.to_json_tokens(default_plugins, bazel_config))
+                    .collect();
+                quote! {
+                    ::rust_buildkite::serde_json::Value::Array(vec![#(#item_tokens),*])
+                }
+            }
+            PluginConfigValue::Step(step) => {
+                step.to_embedded_json_tokens(default_plugins, bazel_config)
             }
         }
     }
@@ -1876,9 +2023,11 @@ impl StepDef {
                 "plugin" => {
                     let name: LitStr = args.parse()?;
                     args.parse::<Token![,]>()?;
-                    let config = NestedValue::parse(&args)?;
-                    step.plugins
-                        .push(NestedValue::Object(vec![(name.value(), config)]));
+                    let config = PluginConfigValue::parse(&args)?;
+                    step.plugins.push(PluginConfigValue::Object(vec![(
+                        name.value(),
+                        config,
+                    )]));
                 }
                 "notify_slack" => {
                     let channel: LitStr = args.parse()?;
@@ -2193,7 +2342,7 @@ impl StepDef {
                     let plugins_content;
                     bracketed!(plugins_content in content);
                     while !plugins_content.is_empty() {
-                        let plugin = NestedValue::parse(&plugins_content)?;
+                        let plugin = PluginConfigValue::parse(&plugins_content)?;
                         step.plugins.push(plugin);
                         if plugins_content.peek(Token![,]) {
                             plugins_content.parse::<Token![,]>()?;
@@ -2615,7 +2764,7 @@ impl StepDef {
                     let plugins_content;
                     bracketed!(plugins_content in content);
                     while !plugins_content.is_empty() {
-                        let plugin = NestedValue::parse(&plugins_content)?;
+                        let plugin = PluginConfigValue::parse(&plugins_content)?;
                         step.plugins.push(plugin);
                         if plugins_content.peek(Token![,]) {
                             plugins_content.parse::<Token![,]>()?;
@@ -4608,7 +4757,7 @@ struct CommandStepDef {
     if_condition: Option<LitStr>,
     cache: Option<CacheConfig>,
     retry: Option<RetryConfig>,
-    plugins: Vec<NestedValue>,
+    plugins: Vec<PluginConfigValue>,
     /// Skip `default_plugins` for this step only. A host-only step — an image build that
     /// needs the agent's own Docker daemon, say — cannot run inside the default `docker`
     /// plugin, and nothing else in the macro can express that.
@@ -5330,8 +5479,11 @@ impl CommandStepDef {
         };
 
         let plugins_tokens = if !self.plugins.is_empty() {
-            let plugin_values: Vec<TokenStream2> =
-                self.plugins.iter().map(|p| p.to_json_tokens()).collect();
+            let plugin_values: Vec<TokenStream2> = self
+                .plugins
+                .iter()
+                .map(|p| p.to_json_tokens(&[], bazel_config))
+                .collect();
             quote! {
                 .plugins({
                     let __plugins_array = vec![#(#plugin_values),*];
@@ -5442,6 +5594,44 @@ impl CommandStepDef {
         }
     }
 
+    /// Builds the final plugin list using default_plugins when self.plugins is empty.
+    /// Otherwise, self.plugins fully overrides the defaults.
+    fn build_all_plugin_tokens(
+        &self,
+        default_plugins: &[NestedValue],
+        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))] bazel_config: BazelCodegenConfig,
+    ) -> Vec<TokenStream2> {
+        if self.plugins.is_empty() {
+            default_plugins.iter().map(|d| d.to_json_tokens()).collect()
+        } else {
+            self.plugins
+                .iter()
+                .map(|p| p.to_json_tokens(default_plugins, bazel_config))
+                .collect()
+        }
+    }
+
+    /// Embeds this step as a serde_json::Value for use in another plugins' config,
+    /// reusing the normal step codegen and unwrapping its step wrapper.
+    fn to_embedded_json_tokens(
+        &self,
+        default_plugins: &[NestedValue],
+        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))] bazel_config: BazelCodegenConfig,
+    ) -> TokenStream2 {
+        let step_tokens =
+            self.to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config);
+        quote! {
+            ::rust_buildkite::serde_json::to_value(&{
+                match #step_tokens {
+                    ::rust_buildkite::PipelineStepsItem::CommandStep(__cs) => __cs,
+                    _ => unreachable!(
+                        "CommandStepDef::to_tokens_with_default_plugins_and_bazel_config always returns PipelineStepsItem::CommandStep"
+                    ),
+                }
+            }).expect("invalid embedded command step")
+        }
+    }
+
     fn to_tokens_with_default_plugins_and_bazel_config(
         &self,
         default_plugins: &[NestedValue],
@@ -5452,8 +5642,8 @@ impl CommandStepDef {
             return self.to_tokens_inner_with_bazel_config(bazel_config);
         }
 
-        let all_plugins: Vec<&NestedValue> =
-            default_plugins.iter().chain(self.plugins.iter()).collect();
+        let all_plugin_tokens: Vec<TokenStream2> =
+            self.build_all_plugin_tokens(default_plugins, bazel_config);
 
         assert!(!self.commands.is_empty(), "commands must not be empty");
 
@@ -5631,8 +5821,7 @@ impl CommandStepDef {
         };
 
         let plugins_tokens = {
-            let plugin_values: Vec<TokenStream2> =
-                all_plugins.iter().map(|p| p.to_json_tokens()).collect();
+            let plugin_values = &all_plugin_tokens;
             quote! {
                 .plugins({
                     let __plugins_array = vec![#(#plugin_values),*];
@@ -5918,8 +6107,11 @@ impl CommandStepDef {
         };
 
         let plugins_tokens = if !self.plugins.is_empty() {
-            let plugin_values: Vec<TokenStream2> =
-                self.plugins.iter().map(|p| p.to_json_tokens()).collect();
+            let plugin_values: Vec<TokenStream2> = self
+                .plugins
+                .iter()
+                .map(|p| p.to_json_tokens(&[], bazel_config))
+                .collect();
             quote! {
                 .plugins({
                     let __plugins_array = vec![#(#plugin_values),*];
@@ -6039,8 +6231,8 @@ impl CommandStepDef {
             return self.to_group_step_tokens_with_bazel_config(bazel_config);
         }
 
-        let all_plugins: Vec<&NestedValue> =
-            default_plugins.iter().chain(self.plugins.iter()).collect();
+        let all_plugin_tokens: Vec<TokenStream2> =
+            self.build_all_plugin_tokens(default_plugins, bazel_config);
 
         assert!(!self.commands.is_empty(), "commands must not be empty");
 
@@ -6218,8 +6410,7 @@ impl CommandStepDef {
         };
 
         let plugins_tokens = {
-            let plugin_values: Vec<TokenStream2> =
-                all_plugins.iter().map(|p| p.to_json_tokens()).collect();
+            let plugin_values = &all_plugin_tokens;
             quote! {
                 .plugins({
                     let __plugins_array = vec![#(#plugin_values),*];

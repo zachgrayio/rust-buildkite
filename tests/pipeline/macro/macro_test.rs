@@ -116,7 +116,7 @@ mod object_literal {
     }
 
     #[test]
-    fn default_plugins_applied_to_all_command_steps() {
+    fn default_plugins_applied_when_plugins_absent_or_empty() {
         let pipeline = pipeline! {
             default_plugins: [
                 { "vault-secrets#v2.4.0": { server: "https://vault.example.com", path: "secret/ci" } }
@@ -125,10 +125,12 @@ mod object_literal {
                 command {
                     command: cmd!("npm install"),
                     label: "install"
+                    // no plugins: field at all — treated the same as an empty one
                 },
                 command {
                     command: cmd!("npm test"),
-                    label: "test"
+                    label: "test",
+                    plugins: []
                 },
                 wait,
                 command {
@@ -139,16 +141,18 @@ mod object_literal {
         };
 
         let yaml = serde_yaml::to_string(&pipeline).unwrap();
-        let count = yaml.matches("vault-secrets#v2.4.0").count();
         assert_eq!(
-            count, 3,
-            "vault-secrets plugin should be applied to all 3 command steps"
+            yaml.matches("vault-secrets#v2.4.0").count(),
+            3,
+            "every step with no plugins of its own should get the defaults"
         );
         assert!(yaml.contains("https://vault.example.com"));
     }
 
     #[test]
-    fn default_plugins_merged_with_step_plugins() {
+    fn plugins_with_content_is_a_full_override() {
+        // Since this step wrote its own plugin, default_plugins is not applied at all —
+        // no merge, no partial combination. This is a full replacement.
         let pipeline = pipeline! {
             default_plugins: [
                 { "vault-secrets#v2.4.0": { server: "https://vault.example.com" } }
@@ -165,8 +169,219 @@ mod object_literal {
         };
 
         let yaml = serde_yaml::to_string(&pipeline).unwrap();
-        assert!(yaml.contains("vault-secrets#v2.4.0"));
+        assert!(!yaml.contains("vault-secrets#v2.4.0"), "defaults must not apply once plugins: has content");
         assert!(yaml.contains("docker#v5.0.0"));
+    }
+
+    #[test]
+    fn embedded_command_step_in_plugin_config_gets_defaults_when_plugins_absent() {
+        // A non-empty `{ ... }` value written anywhere inside a plugin's own config (here,
+        // monorepo-diff's watch[].config) that fully parses as a command step is a real,
+        // embedded CommandStepDef — it follows the exact same default_plugins rule a top-level
+        // step does, automatically, with no flag or special case: no plugins: field at all
+        // means "give me the defaults". Nothing about this is specific to monorepo-diff — it's
+        // recognized purely by shape (no marker keyword needed), not by plugin name or field
+        // name.
+        let pipeline = pipeline! {
+            default_plugins: [
+                { "vault-secrets#v2.4.0": { server: "https://vault.example.com" } }
+            ],
+            steps: [
+                command {
+                    command: cmd!("true"),
+                    label: "diff",
+                    plugins: [
+                        { "monorepo-diff#v1.10.0": {
+                            diff: "cat changed_files.txt",
+                            watch: [
+                                {
+                                    path: "tools/**",
+                                    config: {
+                                        label: "nested_step",
+                                        command: cmd!("echo hi"),
+                                    },
+                                },
+                            ],
+                        }},
+                    ]
+                }
+            ]
+        };
+
+        let yaml = serde_yaml::to_string(&pipeline).unwrap();
+        assert_eq!(
+            yaml.matches("vault-secrets#v2.4.0").count(),
+            1,
+            "a nested config with no plugins: field should get default_plugins automatically"
+        );
+    }
+
+    #[test]
+    fn embedded_command_step_in_plugin_config_plugins_with_content_is_full_override() {
+        // Same rule as a top-level step: once this embedded step declares its own plugins:,
+        // default_plugins is not applied at all — full replacement, not a merge.
+        let pipeline = pipeline! {
+            default_plugins: [
+                { "vault-secrets#v2.4.0": { server: "https://vault.example.com" } }
+            ],
+            steps: [
+                command {
+                    command: cmd!("true"),
+                    label: "diff",
+                    plugins: [
+                        { "monorepo-diff#v1.10.0": {
+                            diff: "cat changed_files.txt",
+                            watch: [
+                                {
+                                    path: "tools/**",
+                                    config: {
+                                        label: "nested_step",
+                                        command: cmd!("echo hi"),
+                                        plugins: [
+                                            { "docker#v5.0.0": { image: "node:18" } }
+                                        ],
+                                    },
+                                },
+                            ],
+                        }},
+                    ]
+                }
+            ]
+        };
+
+        let yaml = serde_yaml::to_string(&pipeline).unwrap();
+        assert_eq!(yaml.matches("vault-secrets#v2.4.0").count(), 0);
+        assert!(yaml.contains("docker#v5.0.0"));
+    }
+
+    #[test]
+    fn embedded_command_step_in_plugin_config_supports_full_command_step_syntax() {
+        // An embedded step value is a genuine, reused CommandStepDef — not a
+        // reduced special-purpose schema. Confirm fields that have nothing to do with
+        // default_plugins (retry, env, artifact_paths, multiple commands) work exactly as
+        // they do on a top-level command step.
+        let pipeline = pipeline! {
+            steps: [
+                command {
+                    command: cmd!("true"),
+                    label: "diff",
+                    plugins: [
+                        { "monorepo-diff#v1.10.0": {
+                            diff: "cat changed_files.txt",
+                            watch: [
+                                {
+                                    path: "tools/**",
+                                    config: {
+                                        label: "nested_step",
+                                        key: "nested_step",
+                                        commands: [
+                                            cmd!("echo one"),
+                                            cmd!("echo two"),
+                                        ],
+                                        env: {
+                                            NODE_ENV: "test"
+                                        },
+                                        artifact_paths: ["out/**"],
+                                        retry: {
+                                            automatic: { limit: 2 }
+                                        },
+                                    },
+                                },
+                            ],
+                        }},
+                    ]
+                }
+            ]
+        };
+
+        let yaml = serde_yaml::to_string(&pipeline).unwrap();
+        assert!(yaml.contains("nested_step"));
+        assert!(yaml.contains("echo one"));
+        assert!(yaml.contains("echo two"));
+        assert!(yaml.contains("NODE_ENV"));
+        assert!(yaml.contains("out/**"));
+        assert!(yaml.contains("retry:"));
+    }
+
+    #[test]
+    fn embedded_command_step_recognized_by_shape_not_by_plugin_name() {
+        // Recognition is purely structural (a non-empty object that fully parses as a command
+        // step with at least one command), not tied to monorepo-diff or any other specific
+        // plugin, and not tied to a field named "config". A made-up plugin embedding a step
+        // under an arbitrary field name gets exactly the same treatment, with no code changes
+        // anywhere in the crate.
+        let pipeline = pipeline! {
+            default_plugins: [
+                { "vault-secrets#v2.4.0": { server: "https://vault.example.com" } }
+            ],
+            steps: [
+                command {
+                    command: cmd!("true"),
+                    label: "diff",
+                    plugins: [
+                        { "some-made-up-plugin#v1.0.0": {
+                            on_match: {
+                                label: "made_up_nested_step",
+                                command: cmd!("echo made up"),
+                            },
+                        }},
+                    ]
+                }
+            ]
+        };
+
+        let yaml = serde_yaml::to_string(&pipeline).unwrap();
+        assert!(yaml.contains("made_up_nested_step"));
+        assert!(yaml.contains("echo made up"));
+        assert_eq!(
+            yaml.matches("vault-secrets#v2.4.0").count(),
+            1,
+            "the embedded step should get default_plugins automatically, exactly like monorepo-diff's does"
+        );
+    }
+
+    #[test]
+    fn empty_plugin_config_object_is_not_treated_as_embedded_step() {
+        // Speculative embedded-step recognition must never misfire on a plugin with no
+        // arguments at all (an extremely common, real shape — e.g. the bazel plugin in this
+        // repo's own premerge pipeline) — an empty `{}` is always an ordinary empty object,
+        // never an embedded step.
+        let pipeline = pipeline! {
+            steps: [
+                command {
+                    command: cmd!("true"),
+                    label: "diff",
+                    plugins: [
+                        { "./.buildkite/plugins/bazel": {} }
+                    ]
+                }
+            ]
+        };
+
+        let yaml = serde_yaml::to_string(&pipeline).unwrap();
+        assert!(yaml.contains("./.buildkite/plugins/bazel"));
+    }
+
+    #[test]
+    fn plugin_config_object_without_a_command_is_not_treated_as_embedded_step() {
+        // A plugin config object that happens to share some field names with CommandStepDef
+        // (e.g. "label") but never actually defines a command must fall back to being an
+        // ordinary generic object, not a commandless embedded step.
+        let pipeline = pipeline! {
+            steps: [
+                command {
+                    command: cmd!("true"),
+                    label: "diff",
+                    plugins: [
+                        { "some-plugin#v1.0.0": { label: "not-a-step", key: "not-a-step-either" } }
+                    ]
+                }
+            ]
+        };
+
+        let yaml = serde_yaml::to_string(&pipeline).unwrap();
+        assert!(yaml.contains("not-a-step"));
+        assert!(yaml.contains("not-a-step-either"));
     }
 
     #[test]
