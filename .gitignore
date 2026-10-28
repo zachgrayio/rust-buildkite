@@ -38,8 +38,9 @@
 # .idea/artifacts
 # .idea/compiler.xml
 # .idea/jarRepositories.xml
-# .idea/modules.xml
-# .idea/*.iml
+# RustRover regenerates module files from Cargo.toml, so they are ignored.
+.idea/modules.xml
+.idea/*.iml
 # .idea/modules
 # *.iml
 # *.ipr
