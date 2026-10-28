@@ -636,13 +636,13 @@ mod arg_separator_placement {
         let cmd = bazel_cmd(&p);
         let tokens: Vec<&str> = cmd.split_whitespace().collect();
         let dd = tokens.iter().position(|t| *t == "--").unwrap();
-        let post: &[&str] = &tokens[dd + 1..];
+        let post: &[&str] = tokens.get(dd + 1..).unwrap_or_default();
         assert!(
-            post.iter().any(|t| *t == "--branch"),
+            post.contains(&"--branch"),
             "--branch should remain in program args (after --), got post={post:?}"
         );
         assert!(
-            post.iter().any(|t| *t == "--pr"),
+            post.contains(&"--pr"),
             "--pr should remain in program args (after --), got post={post:?}"
         );
     }

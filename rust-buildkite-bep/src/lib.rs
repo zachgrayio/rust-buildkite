@@ -153,10 +153,10 @@ fn process_event(event: &BuildEvent, result: &mut DryRunResult) {
                             result.expanded_targets.push(tc.label.clone());
                         }
                     }
-                    Id::TargetCompleted(tc) => {
-                        if !tc.label.is_empty() && !result.expanded_targets.contains(&tc.label) {
-                            result.expanded_targets.push(tc.label.clone());
-                        }
+                    Id::TargetCompleted(tc)
+                        if !tc.label.is_empty() && !result.expanded_targets.contains(&tc.label) =>
+                    {
+                        result.expanded_targets.push(tc.label.clone());
                     }
                     _ => {}
                 }
@@ -199,10 +199,8 @@ fn process_event(event: &BuildEvent, result: &mut DryRunResult) {
                     result.success = exit_code.code == 0;
                 }
             }
-            Payload::Progress(progress) => {
-                if !progress.stderr.is_empty() {
-                    result.stderr.push_str(&progress.stderr);
-                }
+            Payload::Progress(progress) if !progress.stderr.is_empty() => {
+                result.stderr.push_str(&progress.stderr);
             }
             _ => {}
         }

@@ -169,7 +169,10 @@ mod object_literal {
         };
 
         let yaml = serde_yaml::to_string(&pipeline).unwrap();
-        assert!(!yaml.contains("vault-secrets#v2.4.0"), "defaults must not apply once plugins: has content");
+        assert!(
+            !yaml.contains("vault-secrets#v2.4.0"),
+            "defaults must not apply once plugins: has content"
+        );
         assert!(yaml.contains("docker#v5.0.0"));
     }
 

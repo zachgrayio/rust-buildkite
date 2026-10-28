@@ -457,7 +457,8 @@ impl PluginConfigValue {
     fn to_json_tokens(
         &self,
         default_plugins: &[NestedValue],
-        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))] bazel_config: BazelCodegenConfig,
+        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
+        bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
         match self {
             PluginConfigValue::String(s) => {
@@ -2024,10 +2025,8 @@ impl StepDef {
                     let name: LitStr = args.parse()?;
                     args.parse::<Token![,]>()?;
                     let config = PluginConfigValue::parse(&args)?;
-                    step.plugins.push(PluginConfigValue::Object(vec![(
-                        name.value(),
-                        config,
-                    )]));
+                    step.plugins
+                        .push(PluginConfigValue::Object(vec![(name.value(), config)]));
                 }
                 "notify_slack" => {
                     let channel: LitStr = args.parse()?;
@@ -2460,10 +2459,10 @@ impl StepDef {
                         bazel.bep_overrides.use_buildkite_job_invocation_id = Some(false);
                     }
                 }
-                CommandSource::DynamicBazel { bep_overrides, .. } => {
-                    if bep_overrides.use_buildkite_job_invocation_id.is_none() {
-                        bep_overrides.use_buildkite_job_invocation_id = Some(false);
-                    }
+                CommandSource::DynamicBazel { bep_overrides, .. }
+                    if bep_overrides.use_buildkite_job_invocation_id.is_none() =>
+                {
+                    bep_overrides.use_buildkite_job_invocation_id = Some(false);
                 }
                 _ => {}
             }
@@ -4421,24 +4420,6 @@ impl CommandValue {
     }
 
     #[cfg(feature = "bazel")]
-    fn from_dynamic_bazel(
-        base_cmd: String,
-        flags: Option<DynamicValue>,
-        extra_flags: Vec<String>,
-        target: Option<DynamicValue>,
-        args: Vec<DynamicValue>,
-    ) -> Self {
-        Self(CommandSource::DynamicBazel {
-            base_cmd,
-            flags,
-            extra_flags,
-            target,
-            args,
-            bep_overrides: BazelBepOverrides::default(),
-        })
-    }
-
-    #[cfg(feature = "bazel")]
     fn from_dynamic_bazel_with_overrides(
         base_cmd: String,
         flags: Option<DynamicValue>,
@@ -5599,7 +5580,8 @@ impl CommandStepDef {
     fn build_all_plugin_tokens(
         &self,
         default_plugins: &[NestedValue],
-        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))] bazel_config: BazelCodegenConfig,
+        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
+        bazel_config: BazelCodegenConfig,
     ) -> Vec<TokenStream2> {
         if self.plugins.is_empty() {
             default_plugins.iter().map(|d| d.to_json_tokens()).collect()
@@ -5616,7 +5598,8 @@ impl CommandStepDef {
     fn to_embedded_json_tokens(
         &self,
         default_plugins: &[NestedValue],
-        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))] bazel_config: BazelCodegenConfig,
+        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
+        bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
         let step_tokens =
             self.to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config);
@@ -8278,7 +8261,7 @@ impl BazelExpr {
     }
 
     fn to_tokens(&self) -> TokenStream2 {
-        let cmd_string = format!("bazel {}", &self.command);
+        let cmd_string = format!("bazel {}", self.command);
         let verb = &self.verb;
         let command = &self.command;
 
