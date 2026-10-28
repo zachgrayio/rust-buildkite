@@ -1072,6 +1072,10 @@ impl Parse for PipelineDef {
                     let lit: syn::LitBool = input.parse()?;
                     bazel_codegen_config.set_build_event_binary_file_path = lit.value;
                 }
+                "set_execution_log_compact_file_path" => {
+                    let lit: syn::LitBool = input.parse()?;
+                    bazel_codegen_config.set_execution_log_compact_file_path = lit.value;
+                }
                 other => {
                     return Err(Error::new(
                         key.span(),
@@ -2624,6 +2628,10 @@ impl StepDef {
                     let val: syn::LitBool = content.parse()?;
                     bep_overrides.set_build_event_binary_file_path = Some(val.value());
                 }
+                "set_execution_log_compact_file_path" => {
+                    let val: syn::LitBool = content.parse()?;
+                    bep_overrides.set_execution_log_compact_file_path = Some(val.value());
+                }
                 "args" => {
                     if content.peek(syn::token::Bracket) {
                         let args_content;
@@ -3023,6 +3031,10 @@ impl StepDef {
                 "set_build_event_binary_file_path" => {
                     let val: syn::LitBool = cmd_content.parse()?;
                     bep_overrides.set_build_event_binary_file_path = Some(val.value());
+                }
+                "set_execution_log_compact_file_path" => {
+                    let val: syn::LitBool = cmd_content.parse()?;
+                    bep_overrides.set_execution_log_compact_file_path = Some(val.value());
                 }
                 "args" => {
                     if cmd_content.peek(syn::token::Bracket) {
@@ -4330,16 +4342,25 @@ fn bazel_bep_file_flag(cmd_idx: usize) -> String {
     )
 }
 
+#[cfg(feature = "bazel")]
+fn bazel_execlog_file_flag(cmd_idx: usize) -> String {
+    format!(
+        "--execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-{cmd_idx}.log"
+    )
+}
+
 #[derive(Clone, Copy)]
 struct BazelCodegenConfig {
     use_buildkite_job_invocation_id: bool,
     set_build_event_binary_file_path: bool,
+    set_execution_log_compact_file_path: bool,
 }
 
 impl BazelCodegenConfig {
     const DEFAULT: Self = Self {
         use_buildkite_job_invocation_id: true,
         set_build_event_binary_file_path: true,
+        set_execution_log_compact_file_path: true,
     };
 }
 
@@ -4354,6 +4375,7 @@ impl Default for BazelCodegenConfig {
 struct BazelBepOverrides {
     use_buildkite_job_invocation_id: Option<bool>,
     set_build_event_binary_file_path: Option<bool>,
+    set_execution_log_compact_file_path: Option<bool>,
 }
 
 #[cfg(feature = "bazel")]
@@ -4366,6 +4388,9 @@ impl BazelBepOverrides {
             set_build_event_binary_file_path: self
                 .set_build_event_binary_file_path
                 .unwrap_or(base.set_build_event_binary_file_path),
+            set_execution_log_compact_file_path: self
+                .set_execution_log_compact_file_path
+                .unwrap_or(base.set_execution_log_compact_file_path),
         }
     }
 }
@@ -4378,17 +4403,26 @@ fn verb_supports_bep_capture(verb: &str) -> bool {
     )
 }
 
+/// Query verbs don't execute spawns, so an execution log would be empty.
+#[cfg(feature = "bazel")]
+fn verb_executes_actions(verb: &str) -> bool {
+    matches!(verb.trim(), "build" | "test" | "run" | "coverage")
+}
+
 #[cfg(feature = "bazel")]
 fn bazel_runtime_flag_suffix(verb: &str, config: BazelCodegenConfig, cmd_idx: usize) -> String {
     if !verb_supports_bep_capture(verb) {
         return String::new();
     }
-    let mut parts: Vec<String> = Vec::with_capacity(2);
+    let mut parts: Vec<String> = Vec::with_capacity(3);
     if config.use_buildkite_job_invocation_id {
         parts.push(BAZEL_INVOCATION_ID_FLAG.to_string());
     }
     if config.set_build_event_binary_file_path {
         parts.push(bazel_bep_file_flag(cmd_idx));
+    }
+    if config.set_execution_log_compact_file_path && verb_executes_actions(verb) {
+        parts.push(bazel_execlog_file_flag(cmd_idx));
     }
     parts.join(" ")
 }

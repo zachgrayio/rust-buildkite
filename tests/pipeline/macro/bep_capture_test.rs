@@ -1,13 +1,16 @@
 //! Tests for the BEP capture flag injection that the `pipeline!` macro
 //! performs on every supported `bazel_*` step.
 //!
-//! Two pipeline-level booleans control the injection (both default `true`):
+//! Three pipeline-level booleans control the injection (all default `true`,
+//! overridable per call):
 //!   * `use_buildkite_job_invocation_id`     -> `--invocation_id=$$BUILDKITE_JOB_ID`
-//!   * `set_build_event_binary_file_path`    -> `--build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/bep-$$BUILDKITE_JOB_ID.pb`
+//!   * `set_build_event_binary_file_path`    -> `--build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-{n}.pb`
+//!   * `set_execution_log_compact_file_path` -> `--execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-{n}.log`
 //!
 //! Injection only fires for verbs that produce a useful Bazel invocation
 //! (`build`/`test`/`run`/`coverage`/`cquery`/`aquery`); metadata verbs like
-//! `info` / `version` / `mod` are skipped.
+//! `info` / `version` / `mod` are skipped. The execution log is further
+//! limited to verbs that execute actions (`build`/`test`/`run`/`coverage`).
 
 #![allow(unused_imports)]
 
@@ -553,6 +556,148 @@ mod per_call_overrides {
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains(INVOCATION_ID_FLAG), "yaml:\n{yaml}");
         assert!(yaml.contains(BEP_FILE_FLAG), "yaml:\n{yaml}");
+    }
+}
+
+mod execution_log {
+    use super::*;
+
+    const EXECLOG_FLAG: &str =
+        "--execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-0.log";
+
+    #[test]
+    fn executing_verbs_carry_execlog_flag_by_default() {
+        let p = pipeline! {
+            steps: [
+                bazel_build { target_patterns: "//...", label: "b" },
+                bazel_test { target_patterns: "//...", label: "t" },
+                bazel_run { target_patterns: "//foo:bar", label: "r" },
+                bazel_coverage { target_patterns: "//...", label: "c" },
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert_eq!(yaml.matches(EXECLOG_FLAG).count(), 4, "yaml:\n{yaml}");
+    }
+
+    #[test]
+    fn query_and_metadata_verbs_skip_execlog_flag() {
+        let p = pipeline! {
+            steps: [
+                bazel_cquery { target_patterns: "//...", label: "cq" },
+                bazel_aquery { target_patterns: "//...", label: "aq" },
+                bazel_command { verb: "info", label: "info" },
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert!(
+            !yaml.contains("--execution_log_compact_file="),
+            "yaml:\n{yaml}"
+        );
+        assert!(yaml.contains(BEP_FILE_FLAG), "cquery keeps BEP:\n{yaml}");
+    }
+
+    #[test]
+    fn chained_bazel_commands_get_distinct_execlog_paths() {
+        let p = pipeline! {
+            steps: [
+                command {
+                    commands: [
+                        bazel_run { target_patterns: "//a:1" },
+                        bazel_run { target_patterns: "//b:2" },
+                        bazel_run { target_patterns: "//c:3" },
+                    ],
+                    label: "lint",
+                }
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        for n in 0..3 {
+            assert!(
+                yaml.contains(&format!("$$BUILDKITE_JOB_ID/exec-{n}.log")),
+                "missing execlog for cmd_idx={n}:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_opt_out_leaves_other_flags() {
+        let p = pipeline! {
+            set_execution_log_compact_file_path: false,
+            steps: [
+                bazel_build { target_patterns: "//...", label: "x" }
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert!(
+            !yaml.contains("--execution_log_compact_file="),
+            "yaml:\n{yaml}"
+        );
+        assert!(yaml.contains(INVOCATION_ID_FLAG));
+        assert!(yaml.contains(BEP_FILE_FLAG));
+    }
+
+    #[test]
+    fn per_call_override_wins_over_pipeline_default() {
+        let p = pipeline! {
+            set_execution_log_compact_file_path: false,
+            steps: [
+                bazel_test {
+                    target_patterns: "//on/...",
+                    set_execution_log_compact_file_path: true,
+                    label: "on",
+                },
+                bazel_test { target_patterns: "//off/...", label: "off" },
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert_eq!(
+            yaml.matches("--execution_log_compact_file=").count(),
+            1,
+            "yaml:\n{yaml}"
+        );
+    }
+
+    #[test]
+    fn per_call_override_in_commands_list() {
+        let p = pipeline! {
+            steps: [
+                command {
+                    commands: [
+                        bazel_run {
+                            target_patterns: "//a:1",
+                            set_execution_log_compact_file_path: false,
+                        },
+                        bazel_run { target_patterns: "//b:2" },
+                    ],
+                    label: "mixed",
+                }
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert!(!yaml.contains("/exec-0.log"), "yaml:\n{yaml}");
+        assert!(yaml.contains("/exec-1.log"), "yaml:\n{yaml}");
+    }
+
+    #[test]
+    fn execlog_flag_precedes_arg_separator() {
+        let p = pipeline! {
+            steps: [
+                bazel_run {
+                    target_patterns: "//foo:bar",
+                    args: ["--x", "y"],
+                    label: "r",
+                }
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        let line = yaml.lines().find(|l| l.contains("bazel run")).unwrap();
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let dd = tokens.iter().position(|t| *t == "--").unwrap();
+        let ex = tokens
+            .iter()
+            .position(|t| t.starts_with("--execution_log_compact_file="))
+            .unwrap();
+        assert!(ex < dd, "line: {line}");
     }
 }
 
