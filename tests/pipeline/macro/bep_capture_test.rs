@@ -250,6 +250,48 @@ mod per_step_ordinal {
             );
         }
     }
+
+    /// Each command in a multi-command step writes its own `bep-{n}.pb` and `exec-{n}.log`, with
+    /// the same `n` for both and `n` increasing in command order, so no invocation overwrites
+    /// another's files and consumers can pair them by index.
+    #[test]
+    fn chained_bazel_commands_pair_bep_and_execlog_by_increasing_index() {
+        let p = pipeline! {
+            steps: [
+                command {
+                    commands: [
+                        bazel_build { target_patterns: "//a:1" },
+                        bazel_test { target_patterns: "//b:2" },
+                        bazel_run { target_patterns: "//c:3" },
+                    ],
+                    label: "chain",
+                }
+            ]
+        };
+        let value: serde_yaml::Value = serde_yaml::to_value(&p).unwrap();
+        let commands = value["steps"][0]["commands"]
+            .as_sequence()
+            .expect("commands list");
+        let index_of = |cmd: &str, prefix: &str, suffix: &str| -> usize {
+            let start = cmd
+                .find(prefix)
+                .unwrap_or_else(|| panic!("{prefix} missing: {cmd}"))
+                + prefix.len();
+            let end = start + cmd[start..].find(suffix).unwrap();
+            cmd[start..end].parse().unwrap()
+        };
+        let indexes: Vec<usize> = commands
+            .iter()
+            .map(|c| {
+                let cmd = c.as_str().unwrap();
+                let bep = index_of(cmd, "$$BUILDKITE_JOB_ID/bep-", ".pb");
+                let exec = index_of(cmd, "$$BUILDKITE_JOB_ID/exec-", ".log");
+                assert_eq!(bep, exec, "BEP and execution log indexes differ: {cmd}");
+                bep
+            })
+            .collect();
+        assert_eq!(indexes, [0, 1, 2]);
+    }
 }
 
 mod verb_gating {
