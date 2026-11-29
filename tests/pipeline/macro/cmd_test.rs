@@ -411,7 +411,7 @@ mod expect_env {
                 command(cmd!("export FOO=bar")).key("export"),
                 command(cmd!("read -r LINE")).key("read"),
                 command(cmd!("set -e")).key("set"),
-                command(cmd!(r#"source "$PROJECT_DIR/env.sh""#)).key("source"),
+                command(cmd!("source /etc/profile")).key("source"),
                 command(cmd!("test -f /etc/passwd")).key("test"),
                 command(cmd!("[ -d /tmp ]")).key("bracket")
             ]
@@ -537,10 +537,11 @@ mod bashrs_behavior {
         assert!(c.contains("jq"));
     }
 
-    // date: Pipe to xargs avoids DET002 entirely (no command substitution)
+    // date: Suppress DET002 inline (bashrs 7.5+ flags date timestamps even outside $(...))
     #[test]
     fn date_workaround_pipe_xargs() {
-        let c = cmd!(r#"date +%Y-%m-%d | xargs -I{} echo "Today is {}""#);
+        let c =
+            cmd!(r#"date +%Y-%m-%d | xargs -I{} echo "Today is {}" # bashrs disable-line=DET002"#);
         assert!(c.contains("date"));
     }
 

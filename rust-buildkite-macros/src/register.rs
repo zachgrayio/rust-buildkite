@@ -169,7 +169,7 @@ pub(crate) fn expand_define_pipeline(attr: TokenStream, item: TokenStream) -> To
         .to_compile_error()
         .into();
     }
-    if let Some(unsafety) = &func.sig.unsafety {
+    if let syn::Safety::Unsafe(unsafety) = &func.sig.safety {
         return Error::new(
             unsafety.span,
             "#[define_pipeline] functions cannot be unsafe",

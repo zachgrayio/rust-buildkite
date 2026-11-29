@@ -22,20 +22,20 @@ bazel = [
 [dependencies]
 async-trait = "0.1"
 inventory = "0.3"
-regress = "0.10"
+regress = "0.12"
 rust-buildkite-bep = { path = "rust-buildkite-bep", optional = true }
 rust-buildkite-macros = { path = "rust-buildkite-macros" }
 rust-buildkite-validation = { path = "rust-buildkite-validation" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "query", "stream", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 serde_yaml = "0.9"
 time = { version = "0.3", features = ["serde", "parsing", "formatting"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 hex = "0.4"
 url = "2.5"
 
@@ -45,14 +45,14 @@ crabtime = "1.1"
 [build-dependencies]
 prettyplease = "0.2.37"
 schemars = "0.8"
-serde_json = "1.0.149"
-syn = "2.0.114"
+serde_json = "1.0.154"
+syn = "2.0.119"
 typify = { git = "https://github.com/zachgrayio/typify", branch = "mixed-types-and-refs" }
 
 [dev-dependencies]
-clap = { version = "4.5", features = ["derive", "env"] }
-ctor = "0.4"
-reqwest = { version = "0.12", features = ["json", "multipart", "stream"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+ctor = "1.0"
+reqwest = { version = "0.13", features = ["json", "multipart", "stream"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 trybuild = "1.0"

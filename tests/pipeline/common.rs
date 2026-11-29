@@ -1,6 +1,6 @@
 /// Set up test environment before any tests run.
 /// This skips runtime validation since tests don't have real workspaces.
-#[ctor::ctor]
+#[ctor::ctor(unsafe)]
 fn init_test_env() {
     unsafe {
         std::env::set_var("BUILDKITE_SKIP_RUNTIME_VALIDATION", "1");
