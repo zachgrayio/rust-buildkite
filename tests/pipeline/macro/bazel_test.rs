@@ -1354,6 +1354,33 @@ mod validation_options {
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains("bazel lint --config=strict //..."));
     }
+
+    #[test]
+    fn pipeline_level_custom_verbs_declared_after_steps() {
+        let p = pipeline! {
+            steps: [
+                bazel_lint {
+                    target_patterns: "//...",
+                    label: "lint",
+                    key: "lint"
+                },
+                command {
+                    label: "deploy",
+                    key: "deploy",
+                    depends_on: ["lint"],
+                    commands: [
+                        bazel_deploy {
+                            target_patterns: "//app:server"
+                        }
+                    ]
+                }
+            ],
+            custom_verbs: ["lint", "deploy"],
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert!(yaml.contains("bazel lint //..."));
+        assert!(yaml.contains("bazel deploy //app:server"));
+    }
 }
 
 mod integration {

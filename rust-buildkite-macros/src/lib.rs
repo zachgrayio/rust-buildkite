@@ -40,7 +40,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use syn::{
     Error, Ident, LitStr, Result, Token, braced, bracketed,
-    parse::{Parse, ParseStream, discouraged::Speculative},
+    parse::{Parse, ParseStream, Parser, discouraged::Speculative},
     parse_macro_input,
     punctuated::Punctuated,
 };
@@ -831,7 +831,7 @@ impl Parse for PipelineDef {
         #[cfg(not(feature = "bazel"))]
         let custom_verbs: Vec<String> = Vec::new();
         let mut env = None;
-        let mut steps = Vec::new();
+        let mut raw_steps: Vec<TokenStream2> = Vec::new();
         let mut presets: std::collections::HashMap<String, PresetDef> =
             std::collections::HashMap::new();
         let mut crons = Vec::new();
@@ -1016,12 +1016,7 @@ impl Parse for PipelineDef {
                 "steps" => {
                     let content;
                     bracketed!(content in input);
-                    #[cfg(feature = "bazel")]
-                    steps.extend(parse_steps(&content, &custom_verbs)?);
-                    #[cfg(not(feature = "bazel"))]
-                    {
-                        steps = parse_steps(&content, &custom_verbs)?;
-                    }
+                    raw_steps.push(content.parse()?);
                 }
                 "agents" => {
                     let content;
@@ -1133,6 +1128,14 @@ impl Parse for PipelineDef {
             }
         }
 
+        // Parse `steps` and `cron` blocks after reading all fields so `custom_verbs` can appear in any order.
+        let mut steps = Vec::new();
+        for raw in raw_steps {
+            let parsed =
+                (|content: ParseStream| parse_steps(content, &custom_verbs)).parse2(raw)?;
+            steps.extend(parsed);
+        }
+
         // Resolution happens after the whole body is parsed, so `presets:` may be
         // declared before or after the `steps:` that reference it.
         for step in &mut steps {
@@ -1140,7 +1143,6 @@ impl Parse for PipelineDef {
                 resolve_preset(command, &presets)?;
             }
         }
-
         let crons = cron::UnparsedCron::parse_all(crons, &custom_verbs)?;
         Ok(PipelineDef {
             allowed_commands,
