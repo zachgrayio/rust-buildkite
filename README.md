@@ -168,7 +168,7 @@ let p = pipeline! {
 | Field | Required | Description |
 | --- | --- | --- |
 | `key` | yes | Unique ID: lowercase letters, digits, `_` and `-` |
-| `schedule` | yes | [Buildkite cronline](https://buildkite.com/docs/pipelines/configure/workflows/scheduled-builds), UTC unless a time zone follows. The compiler checks the field count, minute and hour syntax, the 10-minute minimum and the time zone's shape; Buildkite checks the rest when the schedule syncs |
+| `schedule` | no | [Buildkite cronline](https://buildkite.com/docs/pipelines/configure/workflows/scheduled-builds), UTC unless a time zone follows. The compiler checks the field count, minute and hour syntax, the 10-minute minimum and the time zone's shape; Buildkite checks the rest when the schedule syncs. Without one the cron has no schedule, and the consumer decides when it runs, e.g. on every commit |
 | `steps` | yes | Same syntax as `steps` |
 | `branch` | no | Left to the consumer when omitted |
 | `enabled` | no | Defaults to `true` |
@@ -177,7 +177,7 @@ let p = pipeline! {
 Each block registers a `CronRegistration` at load time. Its `pipeline` fn returns the cron's steps plus the top-level settings (`env`, `agents`, `notify`, `secrets`, default plugins, ...). Syncing schedules and dispatching is up to the consumer:
 
 ```rust
-for cron in rust_buildkite::registered_crons() { /* create or update its Buildkite schedule */ }
+for cron in rust_buildkite::registered_crons() { /* create or update its Buildkite schedule, if it has one */ }
 
 let cron = rust_buildkite::find_cron(&std::env::var("CRON")?).ok_or("unknown cron")?;
 println!("{}", serde_yaml::to_string(&(cron.pipeline)())?);

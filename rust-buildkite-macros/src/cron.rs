@@ -1,7 +1,8 @@
 //! `cron { ... }` blocks inside `pipeline!`.
 //!
 //! Each block declares a scheduled pipeline: Buildkite schedule metadata plus the
-//! steps to upload when the schedule fires. The block expands to a
+//! steps to upload when the schedule fires. A block without a `schedule` has no
+//! Buildkite schedule; when it runs is up to the consumer. The block expands to a
 //! `CronRegistration` submitted to `inventory`, so consumers can list every cron
 //! without calling the function that contains the `pipeline!`.
 //!
@@ -26,7 +27,7 @@ use fields::FieldSet;
 /// A parsed `cron { ... }` block.
 pub(crate) struct CronDef {
     key: LitStr,
-    schedule: LitStr,
+    schedule: Option<LitStr>,
     branch: Option<LitStr>,
     enabled: bool,
     owner: Option<LitStr>,
@@ -148,7 +149,7 @@ impl<'a> CronBuilder<'a> {
         let missing = |field| fields::missing(keyword.span(), "cron block", field);
         Ok(CronDef {
             key: self.key.ok_or_else(|| missing("key"))?,
-            schedule: self.schedule.ok_or_else(|| missing("schedule"))?,
+            schedule: self.schedule,
             branch: self.branch,
             enabled: self.enabled.unwrap_or(true),
             owner: self.owner,
@@ -212,9 +213,16 @@ mod tests {
         assert_eq!(cron.steps.len(), 1);
         let registration = cron.registration(&quote! {}).to_string();
         assert!(
-            registration.contains("schedule : \"@daily\""),
+            registration.contains("schedule : Some (\"@daily\")"),
             "{registration}"
         );
+    }
+
+    #[test]
+    fn schedule_is_optional() {
+        let cron = parse(quote! { key: "on-commit", steps: [command(cmd!("echo hi"))] }).unwrap();
+        let registration = cron.registration(&quote! {}).to_string();
+        assert!(registration.contains("schedule : None"), "{registration}");
     }
 
     #[test]
@@ -225,7 +233,6 @@ mod tests {
                 quote! { schedule: "@daily", #step },
                 "cron block requires `key`",
             ),
-            (quote! { key: "a", #step }, "cron block requires `schedule`"),
             (
                 quote! { key: "a", schedule: "@daily" },
                 "cron block requires `steps`",

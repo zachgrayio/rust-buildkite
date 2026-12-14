@@ -85,8 +85,10 @@ pub struct CronRegistration {
     /// Unique identifier, e.g. `"mobile_deep_link_ios"`.
     pub key: &'static str,
     /// Buildkite cronline, validated at compile time, e.g. `"10 * * * *"` or
-    /// `"0 3 * * * Europe/Bucharest"`. Without a time zone Buildkite uses UTC.
-    pub schedule: &'static str,
+    /// `"0 3 * * * Europe/Bucharest"`. Without a time zone Buildkite uses UTC. `None`
+    /// declares a cron without a Buildkite schedule; when it runs is up to the consumer,
+    /// for example on every commit.
+    pub schedule: Option<&'static str>,
     /// Branch to build. `None` leaves the choice to the consumer.
     pub branch: Option<&'static str>,
     /// Whether the schedule should be active.

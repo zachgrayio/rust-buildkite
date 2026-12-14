@@ -30,6 +30,12 @@ fn mobile_pipeline() -> rust_buildkite::JsonSchemaForBuildkitePipelineConfigurat
                 command(cmd!("echo nightly")).key("nightly"),
             ],
         },
+        cron {
+            key: "cron_test_on_commit",
+            steps: [
+                command(cmd!("echo on commit")).key("on_commit"),
+            ],
+        },
         steps: [
             command(cmd!("echo main")).key("main"),
         ]
@@ -57,7 +63,7 @@ fn cron_yaml(key: &str) -> String {
 #[test]
 fn registers_without_calling_the_enclosing_fn() {
     let cron = find_cron("cron_test_never_called").expect("registered at load time");
-    assert_eq!(cron.schedule, "@daily");
+    assert_eq!(cron.schedule, Some("@daily"));
     assert!(cron.enabled);
     assert_eq!(cron.branch, None);
     assert_eq!(cron.owner, None);
@@ -66,14 +72,16 @@ fn registers_without_calling_the_enclosing_fn() {
 #[test]
 fn records_metadata() {
     let cron = find_cron("cron_test_deep_link").unwrap();
-    assert_eq!(cron.schedule, "10 * * * *");
+    assert_eq!(cron.schedule, Some("10 * * * *"));
     assert_eq!(cron.owner, Some("mobile-qa"));
     assert!(cron.enabled);
 
     let nightly = find_cron("cron_test_nightly").unwrap();
-    assert_eq!(nightly.schedule, "0 3 * * * Europe/Bucharest");
+    assert_eq!(nightly.schedule, Some("0 3 * * * Europe/Bucharest"));
     assert_eq!(nightly.branch, Some("release/next"));
     assert!(!nightly.enabled);
+
+    assert_eq!(find_cron("cron_test_on_commit").unwrap().schedule, None);
 }
 
 #[test]

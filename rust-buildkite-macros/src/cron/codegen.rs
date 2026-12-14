@@ -25,7 +25,8 @@ impl CronDef {
 
     /// The `CronRegistration` value, using `pipeline_fn` to build its pipeline.
     fn registration_literal(&self, pipeline_fn: &TokenStream2) -> TokenStream2 {
-        let (key, schedule, enabled) = (&self.key, &self.schedule, self.enabled);
+        let (key, enabled) = (&self.key, self.enabled);
+        let schedule = option_tokens(self.schedule.as_ref());
         let branch = option_tokens(self.branch.as_ref());
         let owner = option_tokens(self.owner.as_ref());
         quote! {
