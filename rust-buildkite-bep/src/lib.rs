@@ -17,25 +17,25 @@ macro_rules! debug_log {
 #[allow(dead_code)]
 #[allow(clippy::all)]
 pub mod build_event_stream {
-    tonic::include_proto!("build_event_stream");
+    include!(concat!(env!("OUT_DIR"), "/build_event_stream.rs"));
 }
 
 #[allow(dead_code)]
 #[allow(clippy::all)]
 pub mod command_line {
-    tonic::include_proto!("command_line");
+    include!(concat!(env!("OUT_DIR"), "/command_line.rs"));
 }
 
 #[allow(dead_code)]
 #[allow(clippy::all)]
 pub mod blaze {
     pub mod invocation_policy {
-        tonic::include_proto!("blaze.invocation_policy");
+        include!(concat!(env!("OUT_DIR"), "/blaze.invocation_policy.rs"));
     }
     pub mod strategy_policy {
-        tonic::include_proto!("blaze.strategy_policy");
+        include!(concat!(env!("OUT_DIR"), "/blaze.strategy_policy.rs"));
     }
-    tonic::include_proto!("blaze");
+    include!(concat!(env!("OUT_DIR"), "/blaze.rs"));
 }
 
 #[allow(dead_code)]
@@ -45,7 +45,10 @@ pub mod devtools {
         pub mod lib {
             pub mod packages {
                 pub mod metrics {
-                    tonic::include_proto!("devtools.build.lib.packages.metrics");
+                    include!(concat!(
+                        env!("OUT_DIR"),
+                        "/devtools.build.lib.packages.metrics.rs"
+                    ));
                 }
             }
         }
@@ -55,21 +58,21 @@ pub mod devtools {
 #[allow(dead_code)]
 #[allow(clippy::all)]
 pub mod failure_details {
-    tonic::include_proto!("failure_details");
+    include!(concat!(env!("OUT_DIR"), "/failure_details.rs"));
 }
 
 #[allow(dead_code)]
 #[allow(clippy::all)]
 pub mod tools {
     pub mod protos {
-        tonic::include_proto!("tools.protos");
+        include!(concat!(env!("OUT_DIR"), "/tools.protos.rs"));
     }
 }
 
 #[allow(dead_code)]
 #[allow(clippy::all)]
 pub mod options {
-    tonic::include_proto!("options");
+    include!(concat!(env!("OUT_DIR"), "/options.rs"));
 }
 
 use build_event_stream::{BuildEvent, build_event::Payload, build_event_id::Id};
