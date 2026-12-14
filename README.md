@@ -143,9 +143,60 @@ fn main() {
 }
 ```
 
+### Scheduled Pipelines (`cron`)
+
+A `cron { ... }` block inside `pipeline!` declares a scheduled pipeline. Repeat it for each schedule:
+
+```rust
+let p = pipeline! {
+    env: { BAZEL_DEPLOYMENT: "true" }, // every cron and the regular pipeline
+    cron {
+        key: "shift_digest",
+        schedule: "0 6 * * *",
+        owner: "mobile-qa",
+        steps: [
+            command {
+                command: cmd!("./shift-digest.sh \"$REGION\" \"$START\""),
+                env: { REGION: "eu-west-1", START: runtime!(yesterday()) }, // this step only
+            },
+        ],
+    },
+    steps: [ /* regular steps; cron steps aren't added here */ ],
+};
+```
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `key` | yes | Unique ID: lowercase letters, digits, `_` and `-` |
+| `schedule` | yes | [Buildkite cronline](https://buildkite.com/docs/pipelines/configure/workflows/scheduled-builds), UTC unless a time zone follows. The compiler checks the field count, minute and hour syntax, the 10-minute minimum and the time zone's shape; Buildkite checks the rest when the schedule syncs |
+| `steps` | yes | Same syntax as `steps` |
+| `branch` | no | Left to the consumer when omitted |
+| `enabled` | no | Defaults to `true` |
+| `owner` | no | Responsible team or person |
+
+Each block registers a `CronRegistration` at load time. Its `pipeline` fn returns the cron's steps plus the top-level settings (`env`, `agents`, `notify`, `secrets`, default plugins, ...). Syncing schedules and dispatching is up to the consumer:
+
+```rust
+for cron in rust_buildkite::registered_crons() { /* create or update its Buildkite schedule */ }
+
+let cron = rust_buildkite::find_cron(&std::env::var("CRON")?).ok_or("unknown cron")?;
+println!("{}", serde_yaml::to_string(&(cron.pipeline)())?);
+```
+
+Environment variables work as in `steps`: top-level `env` applies to every cron, step `env` (a literal, `comptime!` or `runtime!`) to one step, and `expect_env` declares variables set outside the pipeline. The agent already sets `CI=true`.
+
+Things to know:
+
+- Fields must be literals, and nothing in a block can use locals of the enclosing function.
+- A block registers even inside an `if` that never runs; use `enabled: false` instead.
+- The function containing the `pipeline!` must be linked with `link_pipelines!` (see below), which also takes functions that return the pipeline.
+- `pipeline!` rejects duplicate keys within one invocation. Call `check_unique_cron_keys()` in a test to cover the binary; `find_cron` panics on a duplicate.
+- Alerting isn't built in: add a plugin to the cron's steps or use the inherited `notify`. If that `notify` is invalid, Buildkite disables the schedule.
+- Each `$VAR` not set in `env` is checked when the `pipeline` fn runs (`BUILDKITE_SKIP_RUNTIME_VALIDATION=1` skips it). A `const` in `expect_env` turns off the compile-time check.
+
 ### Linker Requirements
 
-Due to how Rust's linker works with `inventory`, pipeline modules that aren't directly referenced by the binary may be stripped. Use `link_pipelines!` to force linking:
+Due to how Rust's linker works with `inventory`, pipeline modules that aren't directly referenced by the binary may be stripped. Use `link_pipelines!` to force linking. It takes functions of any signature, including cron-only functions that return their `pipeline!`:
 
 Option 1: Manual
 

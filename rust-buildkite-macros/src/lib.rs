@@ -30,6 +30,7 @@ mod debug;
 mod targets;
 
 mod buildkite_conditional;
+mod cron;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -521,6 +522,25 @@ impl PluginConfigValue {
 ///     ]
 /// };
 /// ```
+///
+/// # Scheduled pipelines
+///
+/// Each `cron { ... }` block (no colon, repeatable) registers a
+/// `rust_buildkite::CronRegistration`. Its pipeline runs the block's steps with the
+/// top-level settings (`env`, `agents`, `notify`, ...). The steps aren't added to the
+/// returned pipeline. Cron steps take `env` and are checked against `env` and
+/// `expect_env` like any other step.
+///
+/// ```ignore
+/// let p = pipeline! {
+///     cron {
+///         key: "nightly",
+///         schedule: "0 3 * * * Europe/Bucharest",
+///         steps: [command(cmd!("./nightly.sh"))],
+///     },
+///     steps: [command(cmd!("echo hello"))]
+/// };
+/// ```
 #[proc_macro]
 pub fn pipeline(input: TokenStream) -> TokenStream {
     let pipeline_def = parse_macro_input!(input as PipelineDef);
@@ -770,6 +790,7 @@ struct PipelineDef {
     custom_verbs: Vec<String>,
     env: Option<Vec<(Ident, LitStr)>>,
     steps: Vec<StepDef>,
+    crons: Vec<cron::CronDef>,
     agents: Vec<(String, String)>,
     notify: Vec<NotifyValue>,
     image: Option<String>,
@@ -777,6 +798,26 @@ struct PipelineDef {
     priority: Option<i64>,
     default_plugins: Vec<NestedValue>,
     bazel_codegen_config: BazelCodegenConfig,
+}
+
+/// Parses the contents of a `steps: [...]` list.
+#[cfg(feature = "bazel")]
+fn parse_steps(content: ParseStream, custom_verbs: &[String]) -> Result<Vec<StepDef>> {
+    let mut steps = Vec::new();
+    while !content.is_empty() {
+        steps.push(StepDef::parse_with_custom_verbs(content, custom_verbs)?);
+        if content.peek(Token![,]) {
+            content.parse::<Token![,]>()?;
+        }
+    }
+    Ok(steps)
+}
+
+/// Parses the contents of a `steps: [...]` list. Custom verbs need the `bazel` feature.
+#[cfg(not(feature = "bazel"))]
+fn parse_steps(content: ParseStream, _custom_verbs: &[String]) -> Result<Vec<StepDef>> {
+    let steps = Punctuated::<StepDef, Token![,]>::parse_terminated(content)?;
+    Ok(steps.into_iter().collect())
 }
 
 impl Parse for PipelineDef {
@@ -787,10 +828,13 @@ impl Parse for PipelineDef {
         let mut expect_env = None;
         #[cfg(feature = "bazel")]
         let mut custom_verbs = Vec::new();
+        #[cfg(not(feature = "bazel"))]
+        let custom_verbs: Vec<String> = Vec::new();
         let mut env = None;
         let mut steps = Vec::new();
         let mut presets: std::collections::HashMap<String, PresetDef> =
             std::collections::HashMap::new();
+        let mut crons = Vec::new();
         let mut agents = Vec::new();
         let mut notify = Vec::new();
         let mut image = None;
@@ -801,6 +845,16 @@ impl Parse for PipelineDef {
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
+
+            // `cron { ... }` repeats and takes no colon: each block is its own scheduled pipeline.
+            if key == "cron" {
+                crons.push(cron::UnparsedCron::read(key, input)?);
+                if input.peek(Token![,]) {
+                    input.parse::<Token![,]>()?;
+                }
+                continue;
+            }
+
             input.parse::<Token![:]>()?;
 
             match key.to_string().as_str() {
@@ -963,20 +1017,10 @@ impl Parse for PipelineDef {
                     let content;
                     bracketed!(content in input);
                     #[cfg(feature = "bazel")]
-                    {
-                        while !content.is_empty() {
-                            let step = StepDef::parse_with_custom_verbs(&content, &custom_verbs)?;
-                            steps.push(step);
-                            if content.peek(Token![,]) {
-                                content.parse::<Token![,]>()?;
-                            }
-                        }
-                    }
+                    steps.extend(parse_steps(&content, &custom_verbs)?);
                     #[cfg(not(feature = "bazel"))]
                     {
-                        let step_list: Punctuated<StepDef, Token![,]> =
-                            Punctuated::parse_terminated(&content)?;
-                        steps = step_list.into_iter().collect();
+                        steps = parse_steps(&content, &custom_verbs)?;
                     }
                 }
                 "agents" => {
@@ -1097,6 +1141,7 @@ impl Parse for PipelineDef {
             }
         }
 
+        let crons = cron::UnparsedCron::parse_all(crons, &custom_verbs)?;
         Ok(PipelineDef {
             allowed_commands,
             additional_commands,
@@ -1106,6 +1151,7 @@ impl Parse for PipelineDef {
             custom_verbs,
             env,
             steps,
+            crons,
             agents,
             notify,
             image,
@@ -1206,10 +1252,48 @@ fn resolve_preset(
 
 impl PipelineDef {
     fn generate(&self) -> Result<TokenStream2> {
+        let names = self.allowed_command_names();
+        let allowed: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let pipeline = self.generate_pipeline(&self.steps, &allowed)?;
+        if self.crons.is_empty() {
+            return Ok(pipeline);
+        }
+        let registrations = self.cron_registrations(&allowed)?;
+        Ok(quote! { { #(#registrations)* #pipeline } })
+    }
+
+    /// Commands steps may run, shared by the pipeline and its crons. Skips the `$PATH`
+    /// scan when compile-time validation is off, since nothing reads the result.
+    fn allowed_command_names(&self) -> HashSet<String> {
+        if should_skip_comptime_validation() {
+            return HashSet::new();
+        }
+        let mut names = match &self.allowed_commands {
+            Some(allowed) => allowed.iter().map(|(name, _)| name.clone()).collect(),
+            None => discover_host_path_commands(),
+        };
+        names.extend(self.additional_commands.iter().cloned());
+        names
+    }
+
+    /// A cron runs as its own build: this pipeline's settings with the cron's steps.
+    fn cron_registrations(&self, allowed: &HashSet<&str>) -> Result<Vec<TokenStream2>> {
+        cron::reject_duplicate_keys(&self.crons)?;
+        self.crons
+            .iter()
+            .map(|cron| Ok(cron.registration(&self.generate_pipeline(&cron.steps, allowed)?)))
+            .collect()
+    }
+
+    fn generate_pipeline(
+        &self,
+        steps: &[StepDef],
+        allowed: &HashSet<&str>,
+    ) -> Result<TokenStream2> {
         let mut keys: HashSet<String> = HashSet::new();
         let mut key_spans: Vec<(String, proc_macro2::Span)> = Vec::new();
 
-        for step in &self.steps {
+        for step in steps {
             if let Some((key, span)) = step.get_key() {
                 if keys.contains(&key) {
                     return Err(Error::new(span, format!("duplicate step key: '{}'", key)));
@@ -1218,7 +1302,7 @@ impl PipelineDef {
                 key_spans.push((key, span));
             }
         }
-        for step in &self.steps {
+        for step in steps {
             for (dep, span) in step.get_depends_on() {
                 if !keys.contains(&dep) {
                     let available: Vec<_> = keys.iter().collect();
@@ -1233,21 +1317,11 @@ impl PipelineDef {
             }
         }
         let allow_missing: Vec<&str> = self.expect_paths.iter().map(|s| s.as_str()).collect();
-        Self::validate_paths(&self.steps, &allow_missing)?;
-        let mut allowed_names: HashSet<String> = if let Some(allowed) = &self.allowed_commands {
-            allowed.iter().map(|(s, _)| s.clone()).collect()
-        } else {
-            discover_host_path_commands()
-        };
-        for cmd in &self.additional_commands {
-            allowed_names.insert(cmd.clone());
-        }
-        let allowed_refs: HashSet<&str> = allowed_names.iter().map(|s| s.as_str()).collect();
-        Self::validate_commands(&self.steps, &allowed_refs)?;
-        self.validate_env_vars(&self.steps)?;
+        Self::validate_paths(steps, &allow_missing)?;
+        Self::validate_commands(steps, allowed)?;
+        self.validate_env_vars(steps)?;
 
-        let step_tokens: Vec<TokenStream2> = self
-            .steps
+        let step_tokens: Vec<TokenStream2> = steps
             .iter()
             .map(|s| {
                 s.to_tokens_with_default_plugins_and_bazel_config(
@@ -1361,7 +1435,7 @@ impl PipelineDef {
             .map(|p| quote! { ::rust_buildkite::validation::validate_path(#p); })
             .collect();
 
-        let used_env_vars = self.collect_used_env_vars(&self.steps);
+        let used_env_vars = self.collect_used_env_vars(steps);
         let env_validations: Vec<TokenStream2> = used_env_vars
             .iter()
             .map(|var| quote! { ::rust_buildkite::validation::validate_env_var(#var); })

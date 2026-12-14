@@ -1,0 +1,5 @@
+error: duplicate cron key: 'nightly'
+  --> tests/ui/cron_duplicate_key.rs:13:18
+   |
+13 |             key: "nightly",
+   |                  ^^^^^^^^^
