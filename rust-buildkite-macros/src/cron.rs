@@ -21,7 +21,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use syn::parse::{ParseStream, Parser};
 use syn::{Error, Ident, LitBool, LitStr, Token, braced, bracketed};
 
-use crate::{StepDef, parse_steps};
+use crate::pipeline::parse_steps;
+use crate::step_def::StepDef;
 use fields::FieldSet;
 
 /// A parsed `cron { ... }` block.
