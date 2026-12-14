@@ -2,7 +2,11 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let protoc = protoc_bin_vendored::protoc_bin_path()?;
+    println!("cargo:rerun-if-env-changed=PROTOC");
+    let protoc = match env::var_os("PROTOC") {
+        Some(path) => PathBuf::from(path),
+        None => protoc_bin_vendored::protoc_bin_path()?,
+    };
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
     // Only protobuf messages are exposed; no gRPC clients or servers are generated.
