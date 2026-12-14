@@ -1,0 +1,5 @@
+error: invalid cron schedule `*/5 * * * *`: runs 5 minute(s) apart, but Buildkite does not support intervals under 10 minutes
+ --> tests/ui/cron_invalid_schedule.rs:9:23
+  |
+9 |             schedule: "*/5 * * * *",
+  |                       ^^^^^^^^^^^^^

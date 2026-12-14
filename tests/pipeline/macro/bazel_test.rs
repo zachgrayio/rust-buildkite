@@ -169,7 +169,7 @@ mod shorthand_macros {
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains(
-            "command: bazel run //foo:bar --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb -- --flag value --verbose"
+            "command: bazel run //foo:bar --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb --execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-0.log -- --flag value --verbose"
         ));
     }
 
@@ -186,7 +186,7 @@ mod shorthand_macros {
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains(
-            "command: bazel run //foo:bar --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb -- --help"
+            "command: bazel run //foo:bar --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb --execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-0.log -- --help"
         ));
     }
 
@@ -204,7 +204,7 @@ mod shorthand_macros {
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains(
-            "command: bazel run --jobs=8 //foo:bar --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb -- --program-flag value"
+            "command: bazel run --jobs=8 //foo:bar --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb --execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-0.log -- --program-flag value"
         ));
     }
 
@@ -222,7 +222,7 @@ mod shorthand_macros {
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains(
-            "command: bazel run --config=ci //tools:deploy --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb -- --env prod"
+            "command: bazel run --config=ci //tools:deploy --invocation_id=$$BUILDKITE_JOB_ID --build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-0.pb --execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-0.log -- --env prod"
         ));
     }
 
@@ -1354,6 +1354,33 @@ mod validation_options {
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains("bazel lint --config=strict //..."));
     }
+
+    #[test]
+    fn pipeline_level_custom_verbs_declared_after_steps() {
+        let p = pipeline! {
+            steps: [
+                bazel_lint {
+                    target_patterns: "//...",
+                    label: "lint",
+                    key: "lint"
+                },
+                command {
+                    label: "deploy",
+                    key: "deploy",
+                    depends_on: ["lint"],
+                    commands: [
+                        bazel_deploy {
+                            target_patterns: "//app:server"
+                        }
+                    ]
+                }
+            ],
+            custom_verbs: ["lint", "deploy"],
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert!(yaml.contains("bazel lint //..."));
+        assert!(yaml.contains("bazel deploy //app:server"));
+    }
 }
 
 mod integration {
@@ -1776,7 +1803,7 @@ mod structured_bazel_in_commands {
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains("-- --bucket my-bucket --region us-west-2"));
-        assert!(yaml.contains("-- --channel #builds"));
+        assert!(yaml.contains("-- --channel '#builds'"));
     }
 
     #[test]
@@ -1797,7 +1824,7 @@ mod structured_bazel_in_commands {
             ]
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
-        assert!(yaml.contains("-- --title My Title (test) --channel C12345 --verbose"));
+        assert!(yaml.contains("-- --title 'My Title (test)' --channel C12345 --verbose"));
     }
 
     #[test]

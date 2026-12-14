@@ -16,6 +16,9 @@ fn ui_tests() {
     t.compile_fail("tests/ui/undefined_variable.rs");
     t.compile_fail("tests/ui/register_on_struct.rs");
     t.compile_fail("tests/ui/register_unknown_attr.rs");
+    t.compile_fail("tests/ui/cron_colon_syntax.rs");
+    t.compile_fail("tests/ui/cron_duplicate_key.rs");
+    t.compile_fail("tests/ui/cron_invalid_schedule.rs");
 
     #[cfg(feature = "bazel")]
     {

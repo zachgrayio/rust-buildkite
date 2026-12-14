@@ -1,0 +1,5 @@
+error: write `cron { ... }` without a colon; repeat the block for each schedule
+ --> tests/ui/cron_colon_syntax.rs:7:9
+  |
+7 |         cron: {
+  |         ^^^^

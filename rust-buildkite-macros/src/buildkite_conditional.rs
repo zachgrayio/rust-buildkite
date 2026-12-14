@@ -49,7 +49,7 @@ const KNOWN_REFS: &[&str] = &[
     "pipeline.id",
 ];
 
-const KNOWN_FUNCTIONS: &[&str] = &["env", "meta-data"];
+const KNOWN_FUNCTIONS: &[&str] = &["env", "meta-data", "build.env"];
 
 pub struct Lexer<'a> {
     input: Peekable<Chars<'a>>,
@@ -406,10 +406,20 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::RBracket)
             }
             Token::Ident(name) => {
-                let name = name.clone();
+                let mut ref_path = name.clone();
                 self.advance()?;
+                while self.current == Token::Dot {
+                    self.advance()?;
+                    if let Token::Ident(part) = &self.current {
+                        ref_path.push('.');
+                        ref_path.push_str(part);
+                        self.advance()?;
+                    } else {
+                        return Err("Expected identifier after '.'".to_string());
+                    }
+                }
                 if self.current == Token::LParen {
-                    self.validate_function(&name)?;
+                    self.validate_function(&ref_path)?;
                     self.advance()?;
                     if self.current != Token::RParen {
                         self.parse_or_expr()?;
@@ -420,17 +430,6 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&Token::RParen)
                 } else {
-                    let mut ref_path = name;
-                    while self.current == Token::Dot {
-                        self.advance()?;
-                        if let Token::Ident(part) = &self.current {
-                            ref_path.push('.');
-                            ref_path.push_str(part);
-                            self.advance()?;
-                        } else {
-                            return Err("Expected identifier after '.'".to_string());
-                        }
-                    }
                     self.validate_reference(&ref_path)?;
                     Ok(())
                 }
@@ -498,6 +497,17 @@ mod tests {
     #[test]
     fn test_simple_equality() {
         assert!(validate_condition("build.branch == 'main'").is_ok());
+    }
+
+    #[test]
+    fn test_build_env_function() {
+        assert!(
+            validate_condition(
+                r#"build.branch == "main" && build.env("HZ_TERRAFORM_APPLY_ENABLED") == "true""#
+            )
+            .is_ok()
+        );
+        assert!(validate_condition(r#"build.unknown("FOO") == "bar""#).is_err());
         assert!(validate_condition("build.branch == \"main\"").is_ok());
     }
 

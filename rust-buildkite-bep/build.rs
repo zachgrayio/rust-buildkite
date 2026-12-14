@@ -2,15 +2,17 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    unsafe { env::set_var("PROTOC", protoc_bin_vendored::protoc_bin_path().unwrap()) };
-
+    println!("cargo:rerun-if-env-changed=PROTOC");
+    let protoc = match env::var_os("PROTOC") {
+        Some(path) => PathBuf::from(path),
+        None => protoc_bin_vendored::protoc_bin_path()?,
+    };
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
-    tonic_build::configure()
-        .build_server(false)
-        .build_client(false)
+    // Only protobuf messages are exposed; no gRPC clients or servers are generated.
+    prost_build::Config::new()
+        .protoc_executable(protoc)
         .file_descriptor_set_path(out_dir.join("proto_descriptor.bin"))
-        .emit_rerun_if_changed(false)
         .compile_protos(
             &[
                 "proto/src/main/java/com/google/devtools/build/lib/buildeventstream/proto/build_event_stream.proto",
