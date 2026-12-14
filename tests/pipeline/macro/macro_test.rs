@@ -1555,4 +1555,218 @@ mod dynamic_label_and_key {
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains("label: Trigger downstream"));
     }
+
+    #[test]
+    fn extra_plugins_appends_to_default_plugins() {
+        let p = pipeline! {
+            default_plugins: [
+                { "base-plugin#v1.0.0": { key: "base" } }
+            ],
+            steps: [
+                command {
+                    command: cmd!("echo hi"),
+                    label: "With extra",
+                    extra_plugins: [
+                        { "extra-plugin#v2.0.0": { flag: true } }
+                    ]
+                }
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        let base_pos = yaml
+            .find("base-plugin#v1.0.0")
+            .expect("base plugin missing");
+        let extra_pos = yaml
+            .find("extra-plugin#v2.0.0")
+            .expect("extra plugin missing");
+        assert!(
+            base_pos < extra_pos,
+            "extra_plugins should append after default_plugins"
+        );
+    }
+
+    #[test]
+    fn build_env_condition_is_accepted() {
+        let p = pipeline! {
+            steps: [
+                command {
+                    command: cmd!("echo hi"),
+                    label: "Conditional",
+                    r#if: "build.env(\"SKIP_STEP\") != \"true\""
+                }
+            ]
+        };
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert!(yaml.contains("build.env(\"SKIP_STEP\") != \"true\""));
+    }
+
+    #[test]
+    fn define_pipeline_generates_catalog_entry() {
+        #[rust_buildkite::define_pipeline(branch = Exact("main"), id = "CustomMain")]
+        fn sample_main() -> Result<rust_buildkite::Pipeline, String> {
+            Ok(pipeline! {
+                steps: [
+                    command {
+                        command: cmd!("echo ok"),
+                        label: "OK"
+                    }
+                ]
+            })
+        }
+
+        assert_eq!(sample_main_DEFINITION.id, "CustomMain");
+        assert_eq!(sample_main_DEFINITION.name, "Sample Main");
+        assert_eq!(
+            sample_main_DEFINITION.branch,
+            Some(rust_buildkite::BranchPattern::Exact("main"))
+        );
+
+        let catalog = rust_buildkite::Catalog::new(&[sample_main_DEFINITION]).unwrap();
+        let sel = catalog.select(None, Some("main"), None).unwrap();
+        assert_eq!(sel.def.id, "CustomMain");
+        let built = (sel.def.build)().unwrap();
+        let yaml = serde_yaml::to_string(&built).unwrap();
+        assert!(yaml.contains("label: OK"));
+    }
+
+    #[test]
+    fn steps_macro_splices_conditionals_and_loops_into_pipeline() {
+        fn helper_steps(include_extra: bool) -> Vec<rust_buildkite::Step> {
+            rust_buildkite::steps! {
+                command {
+                    command: cmd!("echo helper"),
+                    label: "Helper",
+                    key: "helper",
+                },
+                if include_extra {
+                    command {
+                        command: cmd!("echo extra"),
+                        label: "Extra",
+                        key: "extra",
+                        depends_on: ["helper"],
+                    }
+                }
+            }
+        }
+
+        fn helper_group_steps(targets: &[&str]) -> Vec<rust_buildkite::Step> {
+            rust_buildkite::steps! {
+                for target in targets {
+                    command {
+                        command: cmd!("echo running"),
+                        label: format!("Run {target}"),
+                        key: runtime!(format!("run_{target}")),
+                    }
+                }
+            }
+        }
+
+        let include_branch = true;
+        let targets = ["alpha", "beta"];
+        let p = pipeline! {
+            steps: [
+                ..helper_steps(true),
+                if include_branch {
+                    group {
+                        group: "Dynamic",
+                        key: "dyn_group",
+                        steps: [
+                            ..helper_group_steps(&targets),
+                        ]
+                    }
+                } else {
+                    command {
+                        command: cmd!("echo fallback"),
+                        label: "Fallback",
+                        key: "fallback",
+                    }
+                }
+            ]
+        };
+
+        assert!(rust_buildkite::validate_graph(&p, &[]).is_ok());
+        let yaml = serde_yaml::to_string(&p).unwrap();
+        assert!(yaml.contains("key: helper"));
+        assert!(yaml.contains("key: extra"));
+        assert!(yaml.contains("key: run_alpha"));
+        assert!(yaml.contains("key: run_beta"));
+        assert!(!yaml.contains("key: fallback"));
+    }
+
+    #[test]
+    #[should_panic(expected = "DuplicateKey")]
+    fn spliced_duplicate_key_is_caught_automatically_by_pipeline_macro() {
+        let extra = rust_buildkite::steps! {
+            command {
+                command: cmd!("echo dup"),
+                key: "same_key",
+            }
+        };
+        let _ = pipeline! {
+            steps: [
+                command {
+                    command: cmd!("echo first"),
+                    key: "same_key",
+                },
+                ..extra,
+            ]
+        };
+    }
+
+    #[test]
+    fn cmd_allows_buildkite_deferred_dollar_escapes_and_preserves_them() {
+        // Deferred `$$` variables are evaluated on the Buildkite agent, not the
+        // pipeline generator host, so no `expect_env` is required and runtime
+        // validation must not panic when they are unset locally.
+        let pipeline = pipeline! {
+            steps: [
+                command {
+                    command: cmd!("echo \"$$BUILDKITE_BRANCH\" \"$${DEFERRED_ONLY_UNSET_VAR}\" \"$$(git rev-parse HEAD)\""),
+                    key: "escaped_vars",
+                }
+            ]
+        };
+        let json = serde_json::to_value(&pipeline).unwrap();
+        assert_eq!(
+            json["steps"][0]["command"],
+            "echo \"$$BUILDKITE_BRANCH\" \"$${DEFERRED_ONLY_UNSET_VAR}\" \"$$(git rev-parse HEAD)\""
+        );
+    }
+
+    #[test]
+    fn runtime_commands_and_explicit_empty_depends_on() {
+        let cmds = vec!["echo one".to_string(), "echo two".to_string()];
+        let group = "my-group/prod";
+        let cond = "build.branch == \"main\"";
+        let pipeline = pipeline! {
+            steps: [
+                command {
+                    label: "dynamic list",
+                    key: "dyn_list",
+                    commands: runtime!(cmds),
+                    depends_on: [],
+                    concurrency: 1,
+                    concurrency_group: runtime!(group),
+                    condition: runtime!(cond),
+                },
+                command {
+                    label: "mixed array",
+                    key: "mixed",
+                    commands: [cmd!("echo a"), runtime!("echo b")],
+                },
+            ]
+        };
+        let json = serde_json::to_value(&pipeline).unwrap();
+        assert_eq!(
+            json["steps"][0]["commands"],
+            serde_json::json!(["echo one", "echo two"])
+        );
+        assert_eq!(json["steps"][0]["depends_on"], serde_json::json!([]));
+        assert_eq!(json["steps"][0]["concurrency_group"], "my-group/prod");
+        assert_eq!(json["steps"][0]["if"], "build.branch == \"main\"");
+        assert_eq!(
+            json["steps"][1]["commands"],
+            serde_json::json!(["echo a", "echo b"])
+        );
+    }
 }

@@ -38,4 +38,5 @@ mod skip_test;
 mod soft_fail_test;
 mod text_field_test;
 mod trigger_step_test;
+mod upload_test;
 mod wait_step_test;

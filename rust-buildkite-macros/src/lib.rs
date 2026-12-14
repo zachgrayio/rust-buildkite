@@ -38,6 +38,7 @@ use quote::{ToTokens, quote};
 use std::collections::HashSet;
 #[cfg(feature = "bazel")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use syn::spanned::Spanned;
 use syn::{
     Error, Ident, LitStr, Result, Token, braced, bracketed,
     parse::{Parse, ParseStream, Parser, discouraged::Speculative},
@@ -402,6 +403,7 @@ enum PluginConfigValue {
     Object(Vec<(String, PluginConfigValue)>),
     Array(Vec<PluginConfigValue>),
     Step(Box<CommandStepDef>),
+    Spread(Box<syn::Expr>),
 }
 
 impl ValueGrammar for PluginConfigValue {
@@ -454,10 +456,43 @@ impl PluginConfigValue {
         parse_value(input)
     }
 
+    /// Parses a plugin list item: either `..expr` (spread) or a regular plugin config value.
+    fn parse_list_item(input: ParseStream) -> Result<Self> {
+        if input.peek(Token![..]) {
+            input.parse::<Token![..]>()?;
+            let expr: syn::Expr = input.parse()?;
+            Ok(PluginConfigValue::Spread(Box::new(expr)))
+        } else {
+            Self::parse(input)
+        }
+    }
+
+    /// Emits statements pushing this plugin (or extending from a spread) into `__plugins_array`.
+    fn to_push_tokens(
+        &self,
+        default_plugins: &[PluginConfigValue],
+        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
+        bazel_config: BazelCodegenConfig,
+    ) -> TokenStream2 {
+        match self {
+            PluginConfigValue::Spread(expr) => quote! {
+                __plugins_array.extend(
+                    (#expr).into_iter().map(|__p| {
+                        ::rust_buildkite::serde_json::to_value(__p).expect("invalid plugin")
+                    })
+                );
+            },
+            other => {
+                let val = other.to_json_tokens(default_plugins, bazel_config);
+                quote! { __plugins_array.push(#val); }
+            }
+        }
+    }
+
     /// Converts the plugin config value to JSON tokens.
     fn to_json_tokens(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
@@ -498,6 +533,9 @@ impl PluginConfigValue {
             }
             PluginConfigValue::Step(step) => {
                 step.to_embedded_json_tokens(default_plugins, bazel_config)
+            }
+            PluginConfigValue::Spread(_) => {
+                unreachable!("PluginConfigValue::Spread is only valid as a plugin list item")
             }
         }
     }
@@ -541,13 +579,372 @@ impl PluginConfigValue {
 ///     steps: [command(cmd!("echo hello"))]
 /// };
 /// ```
+fn allow_internal_json(tokens: TokenStream2) -> TokenStream {
+    quote! {
+        {
+            #[allow(clippy::disallowed_types, clippy::disallowed_macros)]
+            {
+                #tokens
+            }
+        }
+    }
+    .into()
+}
+
 #[proc_macro]
 pub fn pipeline(input: TokenStream) -> TokenStream {
     let pipeline_def = parse_macro_input!(input as PipelineDef);
 
     match pipeline_def.generate() {
+        Ok(tokens) => allow_internal_json(tokens),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Like [`pipeline!`], but skips static `depends_on` key validation so an uploaded fragment can
+/// depend on steps defined in the outer pipeline.
+#[proc_macro]
+pub fn pipeline_fragment(input: TokenStream) -> TokenStream {
+    let pipeline_def = parse_macro_input!(input as PipelineDef);
+
+    match pipeline_def.generate_fragment() {
+        Ok(tokens) => allow_internal_json(tokens),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Declaratively builds a `rust_buildkite::InlineUpload` for mid-build dynamic uploads.
+///
+/// Accepts all [`pipeline!`] fields (skipping static `depends_on` key checks so uploaded steps
+/// can depend on steps in the outer pipeline), plus optional inline-upload fields:
+/// - `group: <expr>` — folds uploaded steps into an existing keyless Buildkite group
+/// - `when: { command: <expr>, status: <expr>, reuse_step?: <expr>, on_reuse_failure?: <expr>, on_upload_failure?: <expr>, check_label?: <expr> }` — gates the upload on a command's exit status and optional step reuse
+#[proc_macro]
+pub fn inline_upload(input: TokenStream) -> TokenStream {
+    let pipeline_def = parse_macro_input!(input as PipelineDef);
+
+    match pipeline_def.generate_inline_upload() {
+        Ok(tokens) => allow_internal_json(tokens),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Composable step fragment macro returning `Vec<rust_buildkite::Step>`.
+///
+/// Accepts either a bare list of step items (`command { ... }`, `group { ... }`, `if ... { ... }`,
+/// `for ... { ... }`, `..splice`) or `pipeline!`-style header fields (`default_plugins`,
+/// `allowed_commands`, `additional_commands`, `expect_env`, `expect_paths`, `env`, `steps: [...]`).
+/// Runs the same compile-time `cmd!`, `bazel!`, `r#if`, path, and env validation as `pipeline!`.
+#[proc_macro]
+pub fn steps(input: TokenStream) -> TokenStream {
+    let fragment = parse_macro_input!(input as StepsFragmentDef);
+    match fragment.generate() {
+        Ok(tokens) => allow_internal_json(tokens),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Declaratively builds a single `rust_buildkite::Step`.
+///
+/// Accepts either a single step item (`command { ... }`, `group { ... }`, `block { ... }`,
+/// `wait`, `input { ... }`, `trigger { ... }`) or `pipeline!`-style header fields
+/// (`default_plugins`, `allowed_commands`, `additional_commands`, `expect_env`, `expect_paths`,
+/// `env`) followed by a single step item.
+#[proc_macro]
+pub fn step(input: TokenStream) -> TokenStream {
+    let single = parse_macro_input!(input as SingleStepDef);
+    match single.generate() {
+        Ok(tokens) => allow_internal_json(tokens),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Declaratively builds a single `rust_buildkite::FieldsItem` (`select { ... }` or `text { ... }`).
+#[proc_macro]
+pub fn field(input: TokenStream) -> TokenStream {
+    let field_def = parse_macro_input!(input as SingleFieldDef);
+    match field_def.generate() {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
+    }
+}
+
+struct SingleFieldDef(FieldDef);
+
+impl Parse for SingleFieldDef {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let span = input.span();
+        let field = FieldDef::parse(input)?;
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        }
+        if !input.is_empty() {
+            return Err(
+                input.error("`field!` expects a single `text { ... }` or `select { ... }` field")
+            );
+        }
+        if matches!(field, FieldDef::Spread(_)) {
+            return Err(Error::new(
+                span,
+                "`field!` expects a concrete `text { ... }` or `select { ... }` field, not `..spread`",
+            ));
+        }
+        Ok(Self(field))
+    }
+}
+
+impl SingleFieldDef {
+    fn generate(&self) -> Result<TokenStream2> {
+        Ok(self.0.to_tokens_inner())
+    }
+}
+
+struct SingleStepDef(PipelineDef);
+
+impl Parse for SingleStepDef {
+    fn parse(input: ParseStream) -> Result<Self> {
+        Ok(Self(PipelineDef::parse_inner(input, true)?))
+    }
+}
+
+impl SingleStepDef {
+    fn generate(&self) -> Result<TokenStream2> {
+        let def = &self.0;
+        def.reject_upload_only_fields()?;
+        let steps = &def.steps;
+        if steps.len() != 1 {
+            return Err(Error::new(
+                proc_macro2::Span::call_site(),
+                format!("`step!` expects exactly one step, found {}", steps.len()),
+            ));
+        }
+        let step = &steps[0];
+        if matches!(
+            step,
+            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. }
+        ) {
+            return Err(Error::new(
+                proc_macro2::Span::call_site(),
+                "`step!` expects a single concrete step, not a splice, `if`, or `for`",
+            ));
+        }
+
+        let names = def.allowed_command_names();
+        let allowed: HashSet<&str> = names.iter().map(String::as_str).collect();
+
+        let mut keys = HashSet::new();
+        PipelineDef::collect_static_keys(steps, &mut keys)?;
+
+        let allow_missing: Vec<&str> = def.expect_paths.iter().map(|s| s.as_str()).collect();
+        PipelineDef::validate_paths(steps, &allow_missing)?;
+        PipelineDef::validate_commands(steps, &allowed)?;
+        def.validate_env_vars(steps)?;
+
+        let step_tokens = step.to_tokens_with_default_plugins_and_bazel_config(
+            &def.default_plugins,
+            def.bazel_codegen_config,
+        );
+        let path_validations: Vec<TokenStream2> = def
+            .expect_paths
+            .iter()
+            .map(|p| quote! { ::rust_buildkite::validation::validate_path(#p); })
+            .collect();
+        let used_env_vars = def.collect_used_env_vars(steps);
+        let env_validations: Vec<TokenStream2> = used_env_vars
+            .iter()
+            .map(|var| quote! { ::rust_buildkite::validation::validate_env_var(#var); })
+            .collect();
+
+        Ok(quote! {
+            {
+                ::rust_buildkite::validation::init();
+                #(#path_validations)*
+                #(#env_validations)*
+                #step_tokens
+            }
+        })
+    }
+}
+
+struct StepsFragmentDef(PipelineDef);
+
+impl Parse for StepsFragmentDef {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let fork = input.fork();
+        let is_header_syntax = if let Ok(ident) = fork.parse::<Ident>() {
+            matches!(
+                ident.to_string().as_str(),
+                "allowed_commands"
+                    | "additional_commands"
+                    | "expect_paths"
+                    | "expect_env"
+                    | "custom_verbs"
+                    | "env"
+                    | "default_plugins"
+                    | "steps"
+            ) && fork.peek(Token![:])
+        } else {
+            false
+        };
+
+        if is_header_syntax {
+            Ok(Self(input.parse::<PipelineDef>()?))
+        } else {
+            let steps = parse_steps(input, &[])?;
+            Ok(Self(PipelineDef {
+                allowed_commands: None,
+                additional_commands: Vec::new(),
+                expect_paths: Vec::new(),
+                expect_env: None,
+                #[cfg(feature = "bazel")]
+                custom_verbs: Vec::new(),
+                env: None,
+                steps,
+                crons: Vec::new(),
+                agents: Vec::new(),
+                notify: Vec::new(),
+                image: None,
+                secrets: None,
+                priority: None,
+                default_plugins: Vec::new(),
+                bazel_codegen_config: BazelCodegenConfig::DEFAULT,
+                upload_group: None,
+                upload_gate: None,
+            }))
+        }
+    }
+}
+
+struct UploadGateDef {
+    span: proc_macro2::Span,
+    command: syn::Expr,
+    status: syn::Expr,
+    reuse_step: Option<syn::Expr>,
+    on_reuse_failure: Option<syn::Expr>,
+    on_upload_failure: Option<syn::Expr>,
+    check_label: Option<syn::Expr>,
+}
+
+impl UploadGateDef {
+    fn parse_braced(span: proc_macro2::Span, input: ParseStream) -> Result<Self> {
+        let content;
+        braced!(content in input);
+        let mut command = None;
+        let mut status = None;
+        let mut reuse_step = None;
+        let mut on_reuse_failure = None;
+        let mut on_upload_failure = None;
+        let mut check_label = None;
+
+        while !content.is_empty() {
+            let key: Ident = content.parse()?;
+            content.parse::<Token![:]>()?;
+            match key.to_string().as_str() {
+                "command" => command = Some(content.parse::<syn::Expr>()?),
+                "status" => status = Some(content.parse::<syn::Expr>()?),
+                "reuse_step" => reuse_step = Some(content.parse::<syn::Expr>()?),
+                "on_reuse_failure" => on_reuse_failure = Some(content.parse::<syn::Expr>()?),
+                "on_upload_failure" => on_upload_failure = Some(content.parse::<syn::Expr>()?),
+                "check_label" => check_label = Some(content.parse::<syn::Expr>()?),
+                other => {
+                    return Err(Error::new(
+                        key.span(),
+                        format!(
+                            "unknown field `{other}` in `when`; expected `command`, `status`, \
+                             `reuse_step`, `on_reuse_failure`, `on_upload_failure`, or `check_label`"
+                        ),
+                    ));
+                }
+            }
+            if content.peek(Token![,]) {
+                content.parse::<Token![,]>()?;
+            }
+        }
+
+        let command =
+            command.ok_or_else(|| Error::new(span, "`when` requires `command: <expr>`"))?;
+        let status = status.ok_or_else(|| Error::new(span, "`when` requires `status: <expr>`"))?;
+
+        Ok(Self {
+            span,
+            command,
+            status,
+            reuse_step,
+            on_reuse_failure,
+            on_upload_failure,
+            check_label,
+        })
+    }
+
+    fn to_tokens(&self) -> TokenStream2 {
+        let command = &self.command;
+        let status = &self.status;
+        let mut chain = quote! { ::rust_buildkite::UploadGate::on_exit(#command, #status) };
+        if let Some(step) = &self.reuse_step {
+            chain = quote! { #chain.reuse_step(#step) };
+        }
+        if let Some(cmd) = &self.on_reuse_failure {
+            chain = quote! { #chain.on_reuse_failure(#cmd) };
+        }
+        if let Some(cmd) = &self.on_upload_failure {
+            chain = quote! { #chain.on_upload_failure(#cmd) };
+        }
+        if let Some(label) = &self.check_label {
+            chain = quote! { #chain.check_label(#label) };
+        }
+        chain
+    }
+}
+
+impl StepsFragmentDef {
+    fn generate(&self) -> Result<TokenStream2> {
+        let def = &self.0;
+        def.reject_upload_only_fields()?;
+        let names = def.allowed_command_names();
+        let allowed: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let steps = &def.steps;
+
+        let mut keys = HashSet::new();
+        PipelineDef::collect_static_keys(steps, &mut keys)?;
+
+        let allow_missing: Vec<&str> = def.expect_paths.iter().map(|s| s.as_str()).collect();
+        PipelineDef::validate_paths(steps, &allow_missing)?;
+        PipelineDef::validate_commands(steps, &allowed)?;
+        def.validate_env_vars(steps)?;
+
+        let push_stmts: Vec<TokenStream2> = steps
+            .iter()
+            .map(|s| {
+                s.to_push_tokens_with_default_plugins_and_bazel_config(
+                    &def.default_plugins,
+                    def.bazel_codegen_config,
+                )
+            })
+            .collect();
+
+        let path_validations: Vec<TokenStream2> = def
+            .expect_paths
+            .iter()
+            .map(|p| quote! { ::rust_buildkite::validation::validate_path(#p); })
+            .collect();
+        let used_env_vars = def.collect_used_env_vars(steps);
+        let env_validations: Vec<TokenStream2> = used_env_vars
+            .iter()
+            .map(|var| quote! { ::rust_buildkite::validation::validate_env_var(#var); })
+            .collect();
+
+        let item_ty = quote! { ::rust_buildkite::PipelineStepsItem };
+
+        Ok(quote! {
+            {
+                ::rust_buildkite::validation::init();
+                #(#path_validations)*
+                #(#env_validations)*
+                let mut __steps: ::std::vec::Vec<#item_ty> = ::std::vec::Vec::new();
+                #(#push_stmts)*
+                __steps
+            }
+        })
     }
 }
 
@@ -796,8 +1193,10 @@ struct PipelineDef {
     image: Option<String>,
     secrets: Option<SecretsValue>,
     priority: Option<i64>,
-    default_plugins: Vec<NestedValue>,
+    default_plugins: Vec<PluginConfigValue>,
     bazel_codegen_config: BazelCodegenConfig,
+    upload_group: Option<(proc_macro2::Span, syn::Expr)>,
+    upload_gate: Option<UploadGateDef>,
 }
 
 /// Parses the contents of a `steps: [...]` list.
@@ -822,6 +1221,12 @@ fn parse_steps(content: ParseStream, _custom_verbs: &[String]) -> Result<Vec<Ste
 
 impl Parse for PipelineDef {
     fn parse(input: ParseStream) -> Result<Self> {
+        Self::parse_inner(input, false)
+    }
+}
+
+impl PipelineDef {
+    fn parse_inner(input: ParseStream, allow_bare_step: bool) -> Result<Self> {
         let mut allowed_commands = None;
         let mut additional_commands = Vec::new();
         let mut expect_paths = Vec::new();
@@ -842,8 +1247,20 @@ impl Parse for PipelineDef {
         let mut priority = None;
         let mut default_plugins = Vec::new();
         let mut bazel_codegen_config = BazelCodegenConfig::DEFAULT;
+        let mut upload_group = None;
+        let mut upload_gate = None;
 
         while !input.is_empty() {
+            if allow_bare_step {
+                let fork = input.fork();
+                let is_header = fork.parse::<Ident>().is_ok() && fork.peek(Token![:]);
+                if !is_header {
+                    let rest: TokenStream2 = input.parse()?;
+                    raw_steps.push(rest);
+                    break;
+                }
+            }
+
             let key: Ident = input.parse()?;
 
             // `cron { ... }` repeats and takes no colon: each block is its own scheduled pipeline.
@@ -1096,7 +1513,7 @@ impl Parse for PipelineDef {
                     let content;
                     bracketed!(content in input);
                     while !content.is_empty() {
-                        let plugin = NestedValue::parse(&content)?;
+                        let plugin = PluginConfigValue::parse_list_item(&content)?;
                         default_plugins.push(plugin);
                         if content.peek(Token![,]) {
                             content.parse::<Token![,]>()?;
@@ -1114,6 +1531,13 @@ impl Parse for PipelineDef {
                 "set_execution_log_compact_file_path" => {
                     let lit: syn::LitBool = input.parse()?;
                     bazel_codegen_config.set_execution_log_compact_file_path = lit.value;
+                }
+                "group" => {
+                    let expr: syn::Expr = input.parse()?;
+                    upload_group = Some((key.span(), expr));
+                }
+                "when" => {
+                    upload_gate = Some(UploadGateDef::parse_braced(key.span(), input)?);
                 }
                 other => {
                     return Err(Error::new(
@@ -1161,6 +1585,8 @@ impl Parse for PipelineDef {
             priority,
             default_plugins,
             bazel_codegen_config,
+            upload_group,
+            upload_gate,
         })
     }
 }
@@ -1239,7 +1665,7 @@ fn resolve_preset(
         step.cache = preset.cache.clone();
     }
     if step.timeout_in_minutes.is_none() {
-        step.timeout_in_minutes = preset.timeout_in_minutes.clone();
+        step.timeout_in_minutes = preset.timeout_in_minutes.clone().map(TimeoutValue::Literal);
     }
     let mut merged: Vec<(String, DynamicValue)> = preset
         .env
@@ -1253,15 +1679,54 @@ fn resolve_preset(
 }
 
 impl PipelineDef {
+    fn reject_upload_only_fields(&self) -> Result<()> {
+        if let Some((span, _)) = &self.upload_group {
+            return Err(Error::new(
+                *span,
+                "`group:` at top level is only valid inside `inline_upload!`",
+            ));
+        }
+        if let Some(gate) = &self.upload_gate {
+            return Err(Error::new(
+                gate.span,
+                "`when:` at top level is only valid inside `inline_upload!`",
+            ));
+        }
+        Ok(())
+    }
+
     fn generate(&self) -> Result<TokenStream2> {
+        self.reject_upload_only_fields()?;
         let names = self.allowed_command_names();
         let allowed: HashSet<&str> = names.iter().map(String::as_str).collect();
-        let pipeline = self.generate_pipeline(&self.steps, &allowed)?;
+        let pipeline = self.generate_pipeline(&self.steps, &allowed, true)?;
         if self.crons.is_empty() {
             return Ok(pipeline);
         }
         let registrations = self.cron_registrations(&allowed)?;
         Ok(quote! { { #(#registrations)* #pipeline } })
+    }
+
+    fn generate_fragment(&self) -> Result<TokenStream2> {
+        self.reject_upload_only_fields()?;
+        let names = self.allowed_command_names();
+        let allowed: HashSet<&str> = names.iter().map(String::as_str).collect();
+        self.generate_pipeline(&self.steps, &allowed, false)
+    }
+
+    fn generate_inline_upload(&self) -> Result<TokenStream2> {
+        let names = self.allowed_command_names();
+        let allowed: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let pipeline = self.generate_pipeline(&self.steps, &allowed, false)?;
+        let mut expr = quote! { ::rust_buildkite::InlineUpload::new(#pipeline) };
+        if let Some((_, group)) = &self.upload_group {
+            expr = quote! { #expr.in_group(#group) };
+        }
+        if let Some(gate) = &self.upload_gate {
+            let gate_tokens = gate.to_tokens();
+            expr = quote! { #expr.on_exit(#gate_tokens) };
+        }
+        Ok(expr)
     }
 
     /// Commands steps may run, shared by the pipeline and its crons. Skips the `$PATH`
@@ -1283,27 +1748,56 @@ impl PipelineDef {
         cron::reject_duplicate_keys(&self.crons)?;
         self.crons
             .iter()
-            .map(|cron| Ok(cron.registration(&self.generate_pipeline(&cron.steps, allowed)?)))
+            .map(|cron| {
+                Ok(cron.registration(&self.generate_pipeline(&cron.steps, allowed, true)?))
+            })
             .collect()
     }
 
-    fn generate_pipeline(
-        &self,
-        steps: &[StepDef],
-        allowed: &HashSet<&str>,
-    ) -> Result<TokenStream2> {
-        let mut keys: HashSet<String> = HashSet::new();
-        let mut key_spans: Vec<(String, proc_macro2::Span)> = Vec::new();
-
+    fn collect_static_keys(steps: &[StepDef], keys: &mut HashSet<String>) -> Result<()> {
         for step in steps {
-            if let Some((key, span)) = step.get_key() {
-                if keys.contains(&key) {
-                    return Err(Error::new(span, format!("duplicate step key: '{}'", key)));
+            if let Some((key, span)) = step.get_key()
+                && !keys.insert(key.clone())
+            {
+                return Err(Error::new(span, format!("duplicate step key: '{}'", key)));
+            }
+            match step {
+                StepDef::Conditional {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    let mut then_keys = keys.clone();
+                    Self::collect_static_keys(then_steps, &mut then_keys)?;
+                    let mut else_keys = keys.clone();
+                    Self::collect_static_keys(else_steps, &mut else_keys)?;
+                    keys.extend(then_keys);
+                    keys.extend(else_keys);
                 }
-                keys.insert(key.clone());
-                key_spans.push((key, span));
+                StepDef::ForLoop { body, .. } => {
+                    Self::collect_static_keys(body, keys)?;
+                }
+                _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn has_splice(steps: &[StepDef]) -> bool {
+        steps.iter().any(|step| match step {
+            StepDef::Splice(_) => true,
+            StepDef::Group(g) => Self::has_splice(&g.steps),
+            StepDef::Conditional {
+                then_steps,
+                else_steps,
+                ..
+            } => Self::has_splice(then_steps) || Self::has_splice(else_steps),
+            StepDef::ForLoop { body, .. } => Self::has_splice(body),
+            _ => false,
+        })
+    }
+
+    fn validate_static_depends_on(steps: &[StepDef], keys: &HashSet<String>) -> Result<()> {
         for step in steps {
             for (dep, span) in step.get_depends_on() {
                 if !keys.contains(&dep) {
@@ -1317,16 +1811,45 @@ impl PipelineDef {
                     ));
                 }
             }
+            match step {
+                StepDef::Conditional {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    Self::validate_static_depends_on(then_steps, keys)?;
+                    Self::validate_static_depends_on(else_steps, keys)?;
+                }
+                StepDef::ForLoop { body, .. } => {
+                    Self::validate_static_depends_on(body, keys)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn generate_pipeline(
+        &self,
+        steps: &[StepDef],
+        allowed: &HashSet<&str>,
+        validate_depends_on: bool,
+    ) -> Result<TokenStream2> {
+        let mut keys: HashSet<String> = HashSet::new();
+        Self::collect_static_keys(steps, &mut keys)?;
+        let has_splice = Self::has_splice(steps);
+        if validate_depends_on && !has_splice {
+            Self::validate_static_depends_on(steps, &keys)?;
         }
         let allow_missing: Vec<&str> = self.expect_paths.iter().map(|s| s.as_str()).collect();
         Self::validate_paths(steps, &allow_missing)?;
         Self::validate_commands(steps, allowed)?;
         self.validate_env_vars(steps)?;
 
-        let step_tokens: Vec<TokenStream2> = steps
+        let step_push_stmts: Vec<TokenStream2> = steps
             .iter()
             .map(|s| {
-                s.to_tokens_with_default_plugins_and_bazel_config(
+                s.to_push_tokens_with_default_plugins_and_bazel_config(
                     &self.default_plugins,
                     self.bazel_codegen_config,
                 )
@@ -1443,6 +1966,16 @@ impl PipelineDef {
             .map(|var| quote! { ::rust_buildkite::validation::validate_env_var(#var); })
             .collect();
 
+        let graph_validation = if has_splice {
+            quote! {
+                if let Err(__errors) = ::rust_buildkite::validate_graph_structure(&__result) {
+                    panic!("invalid pipeline graph: {__errors:?}");
+                }
+            }
+        } else {
+            quote! {}
+        };
+
         Ok(quote! {
             {
                 ::rust_buildkite::validation::init();
@@ -1452,9 +1985,11 @@ impl PipelineDef {
 
                 let __result: ::rust_buildkite::JsonSchemaForBuildkitePipelineConfigurationFiles =
                     ::rust_buildkite::JsonSchemaForBuildkitePipelineConfigurationFiles::builder()
-                        .steps(::rust_buildkite::PipelineSteps(vec![
-                            #(#step_tokens),*
-                        ]))
+                        .steps(::rust_buildkite::PipelineSteps({
+                            let mut __steps = ::std::vec::Vec::new();
+                            #(#step_push_stmts)*
+                            __steps
+                        }))
                         .env(#env_tokens)
                         #agents_tokens
                         #notify_tokens
@@ -1463,6 +1998,7 @@ impl PipelineDef {
                         #priority_tokens
                         .try_into()
                         .expect("pipeline construction failed");
+                #graph_validation
                 __result
             }
         })
@@ -1508,6 +2044,17 @@ impl PipelineDef {
                 StepDef::Group(group) => {
                     Self::validate_commands(&group.steps, allowed)?;
                 }
+                StepDef::Conditional {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    Self::validate_commands(then_steps, allowed)?;
+                    Self::validate_commands(else_steps, allowed)?;
+                }
+                StepDef::ForLoop { body, .. } => {
+                    Self::validate_commands(body, allowed)?;
+                }
                 _ => {}
             }
         }
@@ -1536,6 +2083,17 @@ impl PipelineDef {
                 }
                 StepDef::Group(group) => {
                     Self::validate_paths(&group.steps, allow_missing)?;
+                }
+                StepDef::Conditional {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    Self::validate_paths(then_steps, allow_missing)?;
+                    Self::validate_paths(else_steps, allow_missing)?;
+                }
+                StepDef::ForLoop { body, .. } => {
+                    Self::validate_paths(body, allow_missing)?;
                 }
                 _ => {}
             }
@@ -1612,6 +2170,17 @@ impl PipelineDef {
                 StepDef::Group(group) => {
                     Self::validate_env_vars_in_steps(&group.steps, allowed)?;
                 }
+                StepDef::Conditional {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    Self::validate_env_vars_in_steps(then_steps, allowed)?;
+                    Self::validate_env_vars_in_steps(else_steps, allowed)?;
+                }
+                StepDef::ForLoop { body, .. } => {
+                    Self::validate_env_vars_in_steps(body, allowed)?;
+                }
                 _ => {}
             }
         }
@@ -1654,6 +2223,17 @@ impl PipelineDef {
                 StepDef::Group(group) => {
                     Self::collect_used_env_vars_from_steps(&group.steps, allowed, used);
                 }
+                StepDef::Conditional {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    Self::collect_used_env_vars_from_steps(then_steps, allowed, used);
+                    Self::collect_used_env_vars_from_steps(else_steps, allowed, used);
+                }
+                StepDef::ForLoop { body, .. } => {
+                    Self::collect_used_env_vars_from_steps(body, allowed, used);
+                }
                 _ => {}
             }
         }
@@ -1661,6 +2241,7 @@ impl PipelineDef {
 }
 
 /// Individual step definition
+#[allow(clippy::large_enum_variant)]
 enum StepDef {
     Command(CommandStepDef),
     Wait(WaitStepDef),
@@ -1668,6 +2249,20 @@ enum StepDef {
     Input(InputStepDef),
     Trigger(TriggerStepDef),
     Group(GroupStepDef),
+    /// `..expr` — splices any `IntoIterator<Item = Step>` (or `GroupStepItem` inside a group).
+    Splice(Box<syn::Expr>),
+    /// `if cond { ... } [else { ... }]` — declarative conditional steps.
+    Conditional {
+        cond: Box<syn::Expr>,
+        then_steps: Vec<StepDef>,
+        else_steps: Vec<StepDef>,
+    },
+    /// `for pat in iter { ... }` — declarative loop over steps.
+    ForLoop {
+        pat: Box<syn::Pat>,
+        iter: Box<syn::Expr>,
+        body: Vec<StepDef>,
+    },
 }
 
 impl Parse for StepDef {
@@ -1677,8 +2272,61 @@ impl Parse for StepDef {
 }
 
 impl StepDef {
+    fn parse_control_or_splice(
+        input: ParseStream,
+        custom_verbs: &[String],
+    ) -> Result<Option<Self>> {
+        if input.peek(Token![..]) {
+            input.parse::<Token![..]>()?;
+            let expr: syn::Expr = input.parse()?;
+            return Ok(Some(StepDef::Splice(Box::new(expr))));
+        }
+        if input.peek(Token![if]) {
+            input.parse::<Token![if]>()?;
+            let cond = syn::Expr::parse_without_eager_brace(input)?;
+            let then_content;
+            braced!(then_content in input);
+            let then_steps = parse_steps(&then_content, custom_verbs)?;
+            let else_steps = if input.peek(Token![else]) {
+                input.parse::<Token![else]>()?;
+                if input.peek(Token![if]) {
+                    vec![Self::parse_control_or_splice(input, custom_verbs)?.unwrap()]
+                } else {
+                    let else_content;
+                    braced!(else_content in input);
+                    parse_steps(&else_content, custom_verbs)?
+                }
+            } else {
+                Vec::new()
+            };
+            return Ok(Some(StepDef::Conditional {
+                cond: Box::new(cond),
+                then_steps,
+                else_steps,
+            }));
+        }
+        if input.peek(Token![for]) {
+            input.parse::<Token![for]>()?;
+            let pat = syn::Pat::parse_multi_with_leading_vert(input)?;
+            input.parse::<Token![in]>()?;
+            let iter = syn::Expr::parse_without_eager_brace(input)?;
+            let body_content;
+            braced!(body_content in input);
+            let body = parse_steps(&body_content, custom_verbs)?;
+            return Ok(Some(StepDef::ForLoop {
+                pat: Box::new(pat),
+                iter: Box::new(iter),
+                body,
+            }));
+        }
+        Ok(None)
+    }
+
     #[cfg(feature = "bazel")]
     fn parse_with_custom_verbs(input: ParseStream, custom_verbs: &[String]) -> Result<Self> {
+        if let Some(step) = Self::parse_control_or_splice(input, custom_verbs)? {
+            return Ok(step);
+        }
         let ident: Ident = input.parse()?;
         let ident_str = ident.to_string();
 
@@ -1800,6 +2448,9 @@ impl StepDef {
 
     #[cfg(not(feature = "bazel"))]
     fn parse_with_custom_verbs(input: ParseStream, _custom_verbs: &[String]) -> Result<Self> {
+        if let Some(step) = Self::parse_control_or_splice(input, _custom_verbs)? {
+            return Ok(step);
+        }
         let ident: Ident = input.parse()?;
         let ident_str = ident.to_string();
 
@@ -1888,19 +2539,37 @@ impl StepDef {
             StepDef::Input(i) => i.key.as_ref(),
             StepDef::Trigger(t) => t.key.as_ref(),
             StepDef::Group(g) => g.key.as_ref(),
-            StepDef::Wait(_) => None,
+            StepDef::Wait(_)
+            | StepDef::Splice(_)
+            | StepDef::Conditional { .. }
+            | StepDef::ForLoop { .. } => None,
         };
         key_value.and_then(|kv| kv.as_literal().map(|(s, span)| (s.to_string(), span)))
     }
 
     fn get_depends_on(&self) -> Vec<(String, proc_macro2::Span)> {
         match self {
-            StepDef::Command(c) => c.depends_on.clone(),
-            StepDef::Block(b) => b.depends_on.clone(),
+            StepDef::Command(c) => c
+                .depends_on
+                .iter()
+                .filter_map(|d| d.step().map(|s| (s.to_string(), d.span())))
+                .collect(),
+            StepDef::Block(b) => b
+                .depends_on
+                .iter()
+                .filter_map(|d| d.step().map(|s| (s.to_string(), d.span())))
+                .collect(),
             StepDef::Input(i) => i.depends_on.clone(),
             StepDef::Trigger(t) => t.depends_on.clone(),
-            StepDef::Group(g) => g.depends_on.clone(),
+            StepDef::Group(g) => g
+                .depends_on
+                .iter()
+                .filter_map(|d| d.step().map(|s| (s.to_string(), d.span())))
+                .collect(),
             StepDef::Wait(w) => w.depends_on.clone(),
+            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
+                Vec::new()
+            }
         }
     }
 
@@ -1915,19 +2584,21 @@ impl StepDef {
                 content.parse::<Token![!]>()?;
                 let cmd_content;
                 syn::parenthesized!(cmd_content in content);
-                let lit: LitStr = cmd_content.parse().map_err(|_| {
-                    Error::new(
-                        cmd_content.span(),
-                        "cmd! requires a string literal, e.g., cmd!(\"npm install\")",
-                    )
-                })?;
                 if ident == "cmd" {
-                    let cmd_expr = CmdExpr::from_lit_str(&lit)?;
+                    let parsed: CmdMacroInput = cmd_content.parse()?;
+                    let cmd_expr = CmdExpr::from_lit_str(&parsed.command)?.with_env(parsed.env);
                     CommandStepDef::new_with_cmd(cmd_expr)
                 } else {
                     #[cfg(feature = "bazel")]
                     {
-                        let bazel_expr = BazelExpr::from_lit_str(&lit, false, false, &[])?;
+                        let parsed = BazelMacroInput::parse_embedded(&cmd_content)?;
+                        let bazel_expr = BazelExpr::from_lit_str(
+                            &parsed.command,
+                            parsed.validate_targets,
+                            parsed.dry_run,
+                            &parsed.custom_verbs,
+                        )?
+                        .with_env(parsed.env);
                         CommandStepDef::new_with_bazel(bazel_expr)
                     }
                     #[cfg(not(feature = "bazel"))]
@@ -1969,8 +2640,7 @@ impl StepDef {
                     step.key = Some(KeyValue::parse(&args)?);
                 }
                 "depends_on" => {
-                    let dep: LitStr = args.parse()?;
-                    step.depends_on.push((dep.value(), dep.span()));
+                    step.depends_on.push(DependsOnEntry::parse(&args)?);
                 }
                 "env" => {
                     let var_name: Ident = args.parse()?;
@@ -1985,16 +2655,22 @@ impl StepDef {
                         args.parse::<Token![!]>()?;
                         let cmd_content;
                         syn::parenthesized!(cmd_content in args);
-                        let lit: LitStr = cmd_content.parse().map_err(|_| {
-                            Error::new(cmd_content.span(), "cmd! requires a string literal")
-                        })?;
                         if ident == "cmd" {
-                            let cmd_expr = CmdExpr::from_lit_str(&lit)?;
+                            let parsed: CmdMacroInput = cmd_content.parse()?;
+                            let cmd_expr =
+                                CmdExpr::from_lit_str(&parsed.command)?.with_env(parsed.env);
                             step.commands.push(CommandValue::from_cmd(cmd_expr));
                         } else {
                             #[cfg(feature = "bazel")]
                             {
-                                let bazel_expr = BazelExpr::from_lit_str(&lit, false, false, &[])?;
+                                let parsed = BazelMacroInput::parse_embedded(&cmd_content)?;
+                                let bazel_expr = BazelExpr::from_lit_str(
+                                    &parsed.command,
+                                    parsed.validate_targets,
+                                    parsed.dry_run,
+                                    &parsed.custom_verbs,
+                                )?
+                                .with_env(parsed.env);
                                 step.commands.push(CommandValue::from_bazel(bazel_expr));
                             }
                             #[cfg(not(feature = "bazel"))]
@@ -2013,11 +2689,10 @@ impl StepDef {
                     }
                 }
                 "timeout_in_minutes" => {
-                    let timeout: syn::LitInt = args.parse()?;
-                    step.timeout_in_minutes = Some(timeout);
+                    step.timeout_in_minutes = Some(TimeoutValue::parse(&args)?);
                 }
                 "soft_fail" => {
-                    step.soft_fail = true;
+                    step.soft_fail = SoftFailDef::Bool(true);
                 }
                 "parallelism" => {
                     let p: syn::LitInt = args.parse()?;
@@ -2025,7 +2700,7 @@ impl StepDef {
                 }
                 "artifact_paths" => {
                     let path: LitStr = args.parse()?;
-                    step.artifact_paths.push(path);
+                    step.artifact_paths.push(ArtifactPathEntry::Literal(path));
                 }
                 "agents" => {
                     if args.peek(syn::token::Brace) {
@@ -2034,7 +2709,7 @@ impl StepDef {
                         while !agents_content.is_empty() {
                             let agent_key: Ident = agents_content.parse()?;
                             agents_content.parse::<Token![:]>()?;
-                            let agent_value: LitStr = agents_content.parse()?;
+                            let agent_value = DynamicValue::parse(&agents_content)?;
                             step.agents.push((agent_key.to_string(), agent_value));
                             if agents_content.peek(Token![,]) {
                                 agents_content.parse::<Token![,]>()?;
@@ -2043,7 +2718,7 @@ impl StepDef {
                     } else {
                         let agent_key: Ident = args.parse()?;
                         args.parse::<Token![,]>()?;
-                        let agent_value: LitStr = args.parse()?;
+                        let agent_value = DynamicValue::parse(&args)?;
                         step.agents.push((agent_key.to_string(), agent_value));
                     }
                 }
@@ -2061,7 +2736,7 @@ impl StepDef {
                             format!("Invalid Buildkite conditional: {}", errors.join("; ")),
                         ));
                     }
-                    step.if_condition = Some(condition);
+                    step.if_condition = Some(DynamicValue::Literal(condition.value()));
                 }
                 "cache" => {
                     let path: LitStr = args.parse()?;
@@ -2120,12 +2795,11 @@ impl StepDef {
                     step.matrix = Some(matrix_value);
                 }
                 "concurrency" => {
-                    let c: syn::LitInt = args.parse()?;
-                    step.concurrency = Some(c);
+                    step.concurrency = Some(ConcurrencyValue::parse(&args)?);
                 }
                 "concurrency_group" => {
                     let group: LitStr = args.parse()?;
-                    step.concurrency_group = Some(group);
+                    step.concurrency_group = Some(DynamicValue::Literal(group.value()));
                 }
                 "skip" => {
                     if args.is_empty() {
@@ -2182,20 +2856,22 @@ impl StepDef {
                             content.parse::<Token![!]>()?;
                             let cmd_content;
                             syn::parenthesized!(cmd_content in content);
-                            let lit: LitStr = cmd_content.parse().map_err(|_| {
-                                Error::new(
-                                    cmd_content.span(),
-                                    "cmd! requires a string literal, e.g., cmd!(\"npm install\")",
-                                )
-                            })?;
                             if ident == "cmd" {
-                                let cmd_expr = CmdExpr::from_lit_str(&lit)?;
+                                let parsed: CmdMacroInput = cmd_content.parse()?;
+                                let cmd_expr =
+                                    CmdExpr::from_lit_str(&parsed.command)?.with_env(parsed.env);
                                 step.commands.push(CommandValue::from_cmd(cmd_expr));
                             } else {
                                 #[cfg(feature = "bazel")]
                                 {
-                                    let bazel_expr =
-                                        BazelExpr::from_lit_str(&lit, false, false, &[])?;
+                                    let parsed = BazelMacroInput::parse_embedded(&cmd_content)?;
+                                    let bazel_expr = BazelExpr::from_lit_str(
+                                        &parsed.command,
+                                        parsed.validate_targets,
+                                        parsed.dry_run,
+                                        &parsed.custom_verbs,
+                                    )?
+                                    .with_env(parsed.env);
                                     step.commands.push(CommandValue::from_bazel(bazel_expr));
                                 }
                                 #[cfg(not(feature = "bazel"))]
@@ -2206,11 +2882,17 @@ impl StepDef {
                                     ));
                                 }
                             }
+                        } else if ident == "runtime" {
+                            content.parse::<Token![!]>()?;
+                            let rt_content;
+                            syn::parenthesized!(rt_content in content);
+                            let expr: syn::Expr = rt_content.parse()?;
+                            step.commands.push(CommandValue::from_runtime(expr));
                         } else {
                             return Err(Error::new(
                                 ident.span(),
                                 format!(
-                                    "expected cmd!(\"...\") or bazel!(\"...\"), got '{}'",
+                                    "expected cmd!(\"...\"), bazel!(\"...\"), or runtime!(...), got '{}'",
                                     ident
                                 ),
                             ));
@@ -2227,77 +2909,111 @@ impl StepDef {
                     }
                 }
                 "commands" => {
-                    let cmds_content;
-                    bracketed!(cmds_content in content);
-                    while !cmds_content.is_empty() {
-                        if cmds_content.peek(Ident) {
-                            let ident: Ident = cmds_content.parse()?;
-                            let ident_str = ident.to_string();
-                            if ident_str == "cmd" || ident_str == "bazel" {
-                                cmds_content.parse::<Token![!]>()?;
-                                let cmd_content;
-                                syn::parenthesized!(cmd_content in cmds_content);
-                                let lit: LitStr = cmd_content.parse().map_err(|_| {
-                                    Error::new(cmd_content.span(), "cmd! requires a string literal")
-                                })?;
-                                if ident_str == "cmd" {
-                                    let cmd_expr = CmdExpr::from_lit_str(&lit)?;
-                                    step.commands.push(CommandValue::from_cmd(cmd_expr));
-                                } else {
+                    if content.peek(Ident) {
+                        let ident: Ident = content.parse()?;
+                        if ident == "runtime" {
+                            content.parse::<Token![!]>()?;
+                            let rt_content;
+                            syn::parenthesized!(rt_content in content);
+                            let expr: syn::Expr = rt_content.parse()?;
+                            step.runtime_commands = Some(expr);
+                        } else {
+                            return Err(Error::new(
+                                ident.span(),
+                                format!("expected [...] or runtime!(...), got '{}'", ident),
+                            ));
+                        }
+                    } else {
+                        let cmds_content;
+                        bracketed!(cmds_content in content);
+                        while !cmds_content.is_empty() {
+                            if cmds_content.peek(Token![..]) {
+                                let dots: Token![..] = cmds_content.parse()?;
+                                let expr: syn::Expr = cmds_content.parse()?;
+                                step.commands
+                                    .push(CommandValue::from_spread(expr, dots.spans[0]));
+                            } else if cmds_content.peek(Ident) {
+                                let ident: Ident = cmds_content.parse()?;
+                                let ident_str = ident.to_string();
+                                if ident_str == "cmd" || ident_str == "bazel" {
+                                    cmds_content.parse::<Token![!]>()?;
+                                    let cmd_content;
+                                    syn::parenthesized!(cmd_content in cmds_content);
+                                    if ident_str == "cmd" {
+                                        let parsed: CmdMacroInput = cmd_content.parse()?;
+                                        let cmd_expr = CmdExpr::from_lit_str(&parsed.command)?
+                                            .with_env(parsed.env);
+                                        step.commands.push(CommandValue::from_cmd(cmd_expr));
+                                    } else {
+                                        #[cfg(feature = "bazel")]
+                                        {
+                                            let parsed =
+                                                BazelMacroInput::parse_embedded(&cmd_content)?;
+                                            let bazel_expr = BazelExpr::from_lit_str(
+                                                &parsed.command,
+                                                parsed.validate_targets,
+                                                parsed.dry_run,
+                                                &parsed.custom_verbs,
+                                            )?
+                                            .with_env(parsed.env);
+                                            step.commands
+                                                .push(CommandValue::from_bazel(bazel_expr));
+                                        }
+                                        #[cfg(not(feature = "bazel"))]
+                                        {
+                                            return Err(Error::new(
+                                                ident.span(),
+                                                "bazel! requires the 'bazel' feature",
+                                            ));
+                                        }
+                                    }
+                                } else if ident_str == "runtime" {
+                                    cmds_content.parse::<Token![!]>()?;
+                                    let rt_content;
+                                    syn::parenthesized!(rt_content in cmds_content);
+                                    let expr: syn::Expr = rt_content.parse()?;
+                                    step.commands.push(CommandValue::from_runtime(expr));
+                                } else if ident_str.starts_with("bazel_")
+                                    || ident_str == "bazel_command"
+                                {
                                     #[cfg(feature = "bazel")]
                                     {
-                                        let bazel_expr =
-                                            BazelExpr::from_lit_str(&lit, false, false, &[])?;
-                                        step.commands.push(CommandValue::from_bazel(bazel_expr));
+                                        let cmd_value = Self::parse_structured_bazel_in_commands(
+                                            &cmds_content,
+                                            &ident,
+                                            ident.span(),
+                                            validate_targets,
+                                            dry_run,
+                                            pipeline_custom_verbs,
+                                            &step_custom_verbs,
+                                        )?;
+                                        step.commands.push(cmd_value);
                                     }
                                     #[cfg(not(feature = "bazel"))]
                                     {
                                         return Err(Error::new(
                                             ident.span(),
-                                            "bazel! requires the 'bazel' feature",
+                                            "bazel_* commands require the 'bazel' feature. Add `features = [\"bazel\"]` to your dependency.",
                                         ));
                                     }
-                                }
-                            } else if ident_str.starts_with("bazel_")
-                                || ident_str == "bazel_command"
-                            {
-                                #[cfg(feature = "bazel")]
-                                {
-                                    let cmd_value = Self::parse_structured_bazel_in_commands(
-                                        &cmds_content,
-                                        &ident,
-                                        ident.span(),
-                                        validate_targets,
-                                        dry_run,
-                                        pipeline_custom_verbs,
-                                        &step_custom_verbs,
-                                    )?;
-                                    step.commands.push(cmd_value);
-                                }
-                                #[cfg(not(feature = "bazel"))]
-                                {
+                                } else {
                                     return Err(Error::new(
                                         ident.span(),
-                                        "bazel_* commands require the 'bazel' feature. Add `features = [\"bazel\"]` to your dependency.",
+                                        format!(
+                                            "expected cmd!(\"...\"), bazel!(\"...\"), runtime!(...), or bazel_* {{ ... }}, got '{}'",
+                                            ident_str
+                                        ),
                                     ));
                                 }
                             } else {
                                 return Err(Error::new(
-                                    ident.span(),
-                                    format!(
-                                        "expected cmd!(\"...\"), bazel!(\"...\"), or bazel_* {{ ... }}, got '{}'",
-                                        ident_str
-                                    ),
+                                    cmds_content.span(),
+                                    "expected cmd!(\"...\"), bazel!(\"...\"), runtime!(...), or bazel_* {{ ... }} in commands array",
                                 ));
                             }
-                        } else {
-                            return Err(Error::new(
-                                cmds_content.span(),
-                                "expected cmd!(\"...\"), bazel!(\"...\"), or bazel_* {{ ... }} in commands array",
-                            ));
-                        }
-                        if cmds_content.peek(Token![,]) {
-                            cmds_content.parse::<Token![,]>()?;
+                            if cmds_content.peek(Token![,]) {
+                                cmds_content.parse::<Token![,]>()?;
+                            }
                         }
                     }
                 }
@@ -2321,38 +3037,24 @@ impl StepDef {
                     }
                 }
                 "depends_on" => {
-                    let deps_content;
-                    bracketed!(deps_content in content);
-                    while !deps_content.is_empty() {
-                        let dep: LitStr = deps_content.parse()?;
-                        step.depends_on.push((dep.value(), dep.span()));
-                        if deps_content.peek(Token![,]) {
-                            deps_content.parse::<Token![,]>()?;
-                        }
-                    }
+                    DependsOnEntry::parse_field(
+                        &content,
+                        &mut step.depends_on,
+                        &mut step.explicit_empty_depends_on,
+                    )?;
                 }
                 "timeout_in_minutes" => {
-                    let timeout: syn::LitInt = content.parse()?;
-                    step.timeout_in_minutes = Some(timeout);
+                    step.timeout_in_minutes = Some(TimeoutValue::parse(&content)?);
                 }
                 "soft_fail" => {
-                    let val: syn::LitBool = content.parse()?;
-                    step.soft_fail = val.value();
+                    step.soft_fail = SoftFailDef::parse(&content)?;
                 }
                 "parallelism" => {
                     let p: syn::LitInt = content.parse()?;
                     step.parallelism = Some(p);
                 }
                 "artifact_paths" => {
-                    let paths_content;
-                    bracketed!(paths_content in content);
-                    while !paths_content.is_empty() {
-                        let path: LitStr = paths_content.parse()?;
-                        step.artifact_paths.push(path);
-                        if paths_content.peek(Token![,]) {
-                            paths_content.parse::<Token![,]>()?;
-                        }
-                    }
+                    ArtifactPathEntry::parse_field(&content, &mut step.artifact_paths)?;
                 }
                 "agents" => {
                     let agents_content;
@@ -2360,7 +3062,7 @@ impl StepDef {
                     while !agents_content.is_empty() {
                         let agent_key: Ident = agents_content.parse()?;
                         agents_content.parse::<Token![:]>()?;
-                        let agent_value: LitStr = agents_content.parse()?;
+                        let agent_value = DynamicValue::parse(&agents_content)?;
                         step.agents.push((agent_key.to_string(), agent_value));
                         if agents_content.peek(Token![,]) {
                             agents_content.parse::<Token![,]>()?;
@@ -2379,16 +3081,20 @@ impl StepDef {
                     }
                 }
                 "condition" | "if" => {
-                    let condition: LitStr = content.parse()?;
-                    if let Err(errors) =
-                        buildkite_conditional::validate_condition(&condition.value())
-                    {
-                        return Err(Error::new(
-                            condition.span(),
-                            format!("Invalid Buildkite conditional: {}", errors.join("; ")),
-                        ));
+                    if content.peek(LitStr) {
+                        let condition: LitStr = content.parse()?;
+                        if let Err(errors) =
+                            buildkite_conditional::validate_condition(&condition.value())
+                        {
+                            return Err(Error::new(
+                                condition.span(),
+                                format!("Invalid Buildkite conditional: {}", errors.join("; ")),
+                            ));
+                        }
+                        step.if_condition = Some(DynamicValue::Literal(condition.value()));
+                    } else {
+                        step.if_condition = Some(DynamicValue::parse(&content)?);
                     }
-                    step.if_condition = Some(condition);
                 }
                 "cache" => {
                     step.cache = Some(CacheConfig::parse(&content)?);
@@ -2418,11 +3124,34 @@ impl StepDef {
                     step.if_changed = Some(IfChangedValue::parse(&content)?);
                 }
                 "plugins" => {
+                    if !step.extra_plugins.is_empty() {
+                        return Err(Error::new(
+                            field.span(),
+                            "cannot specify both `plugins` and `extra_plugins` on the same step",
+                        ));
+                    }
                     let plugins_content;
                     bracketed!(plugins_content in content);
                     while !plugins_content.is_empty() {
-                        let plugin = PluginConfigValue::parse(&plugins_content)?;
+                        let plugin = PluginConfigValue::parse_list_item(&plugins_content)?;
                         step.plugins.push(plugin);
+                        if plugins_content.peek(Token![,]) {
+                            plugins_content.parse::<Token![,]>()?;
+                        }
+                    }
+                }
+                "extra_plugins" => {
+                    if !step.plugins.is_empty() {
+                        return Err(Error::new(
+                            field.span(),
+                            "cannot specify both `plugins` and `extra_plugins` on the same step",
+                        ));
+                    }
+                    let plugins_content;
+                    bracketed!(plugins_content in content);
+                    while !plugins_content.is_empty() {
+                        let plugin = PluginConfigValue::parse_list_item(&plugins_content)?;
+                        step.extra_plugins.push(plugin);
                         if plugins_content.peek(Token![,]) {
                             plugins_content.parse::<Token![,]>()?;
                         }
@@ -2444,12 +3173,10 @@ impl StepDef {
                     step.matrix = Some(matrix_value);
                 }
                 "concurrency" => {
-                    let c: syn::LitInt = content.parse()?;
-                    step.concurrency = Some(c);
+                    step.concurrency = Some(ConcurrencyValue::parse(&content)?);
                 }
                 "concurrency_group" => {
-                    let group: LitStr = content.parse()?;
-                    step.concurrency_group = Some(group);
+                    step.concurrency_group = Some(DynamicValue::parse(&content)?);
                 }
                 "skip" => {
                     if content.peek(syn::LitBool) {
@@ -2501,7 +3228,7 @@ impl StepDef {
                 content.parse::<Token![,]>()?;
             }
         }
-        if step.commands.is_empty() {
+        if step.commands.is_empty() && step.runtime_commands.is_none() {
             return Err(Error::new(
                 input.span(),
                 "command step requires 'command' or 'commands' field",
@@ -2585,15 +3312,18 @@ impl StepDef {
 
         let mut step = CommandStepDef::new_empty();
         let mut verb: Option<String> = fixed_verb.map(|s| s.to_string());
+        let mut startup_flags: Vec<String> = Vec::new();
         let mut target_patterns: Option<DynamicValue> = None;
         let mut target_patterns_span: Option<proc_macro2::Span> = None;
         let mut flags_value: Option<DynamicValue> = None;
         let mut extra_flags: Vec<String> = Vec::new();
-        let mut args: Vec<DynamicValue> = Vec::new();
+        let mut dynamic_flags: Vec<BazelFlagItem> = Vec::new();
+        let mut args: Vec<BazelArgItem> = Vec::new();
         let mut validate_targets = true;
         let mut dry_run = false;
         let mut step_custom_verbs: Vec<String> = Vec::new();
         let mut bep_overrides = BazelBepOverrides::default();
+        let mut cmd_env: Option<CmdEnvSpec> = None;
 
         while !content.is_empty() {
             let field: Ident = content.parse()?;
@@ -2610,24 +3340,70 @@ impl StepDef {
                     let v: LitStr = content.parse()?;
                     verb = Some(v.value());
                 }
+                "startup_flags" => {
+                    if content.peek(syn::token::Bracket) {
+                        let sf_content;
+                        bracketed!(sf_content in content);
+                        while !sf_content.is_empty() {
+                            let f: LitStr = sf_content.parse()?;
+                            startup_flags.push(f.value());
+                            if sf_content.peek(Token![,]) {
+                                sf_content.parse::<Token![,]>()?;
+                            }
+                        }
+                    } else {
+                        let f: LitStr = content.parse()?;
+                        startup_flags.push(f.value());
+                    }
+                }
+                "cmd_env" => {
+                    cmd_env = Some(CmdEnvSpec::parse(&content)?);
+                }
                 "target_patterns" => {
                     target_patterns_span = Some(field.span());
                     target_patterns = Some(DynamicValue::parse(&content)?);
+                }
+                "target_pattern_file" => {
+                    let tpf = DynamicValue::parse(&content)?;
+                    match tpf {
+                        DynamicValue::Literal(s) => {
+                            extra_flags.push(format!("--target_pattern_file={s}"));
+                        }
+                        other => {
+                            let inner = other.to_tokens();
+                            let expr: syn::Expr = syn::parse_quote! {
+                                format!("--target_pattern_file={}", #inner)
+                            };
+                            dynamic_flags.push(BazelFlagItem::Value(DynamicValue::Runtime(expr)));
+                        }
+                    }
                 }
                 "flags" => {
                     if content.peek(syn::token::Bracket) {
                         let flags_content;
                         bracketed!(flags_content in content);
-                        let mut flag_parts: Vec<String> = Vec::new();
+                        let mut parsed: Vec<BazelFlagItem> = Vec::new();
                         while !flags_content.is_empty() {
-                            let flag: LitStr = flags_content.parse()?;
-                            flag_parts.push(flag.value());
+                            parsed.push(BazelFlagItem::parse(&flags_content)?);
                             if flags_content.peek(Token![,]) {
                                 flags_content.parse::<Token![,]>()?;
                             }
                         }
-                        let joined = flag_parts.join(" ");
-                        flags_value = Some(DynamicValue::Literal(joined));
+                        let all_lit = parsed
+                            .iter()
+                            .all(|f| matches!(f, BazelFlagItem::Value(DynamicValue::Literal(_))));
+                        if all_lit {
+                            let joined: Vec<String> = parsed
+                                .into_iter()
+                                .filter_map(|f| match f {
+                                    BazelFlagItem::Value(DynamicValue::Literal(s)) => Some(s),
+                                    _ => None,
+                                })
+                                .collect();
+                            flags_value = Some(DynamicValue::Literal(joined.join(" ")));
+                        } else {
+                            dynamic_flags.extend(parsed);
+                        }
                     } else {
                         flags_value = Some(DynamicValue::parse(&content)?);
                     }
@@ -2709,20 +3485,7 @@ impl StepDef {
                     bep_overrides.set_execution_log_compact_file_path = Some(val.value());
                 }
                 "args" => {
-                    if content.peek(syn::token::Bracket) {
-                        let args_content;
-                        bracketed!(args_content in content);
-                        while !args_content.is_empty() {
-                            let arg = DynamicValue::parse(&args_content)?;
-                            args.push(arg);
-                            if args_content.peek(Token![,]) {
-                                args_content.parse::<Token![,]>()?;
-                            }
-                        }
-                    } else {
-                        let arg = DynamicValue::parse(&content)?;
-                        args.push(arg);
-                    }
+                    BazelArgItem::parse_field(&content, &mut args)?;
                 }
                 "custom_verbs" => {
                     let verbs_content;
@@ -2755,38 +3518,24 @@ impl StepDef {
                     }
                 }
                 "depends_on" => {
-                    let deps_content;
-                    bracketed!(deps_content in content);
-                    while !deps_content.is_empty() {
-                        let dep: LitStr = deps_content.parse()?;
-                        step.depends_on.push((dep.value(), dep.span()));
-                        if deps_content.peek(Token![,]) {
-                            deps_content.parse::<Token![,]>()?;
-                        }
-                    }
+                    DependsOnEntry::parse_field(
+                        &content,
+                        &mut step.depends_on,
+                        &mut step.explicit_empty_depends_on,
+                    )?;
                 }
                 "timeout_in_minutes" => {
-                    let timeout: syn::LitInt = content.parse()?;
-                    step.timeout_in_minutes = Some(timeout);
+                    step.timeout_in_minutes = Some(TimeoutValue::parse(&content)?);
                 }
                 "soft_fail" => {
-                    let val: syn::LitBool = content.parse()?;
-                    step.soft_fail = val.value();
+                    step.soft_fail = SoftFailDef::parse(&content)?;
                 }
                 "parallelism" => {
                     let p: syn::LitInt = content.parse()?;
                     step.parallelism = Some(p);
                 }
                 "artifact_paths" => {
-                    let paths_content;
-                    bracketed!(paths_content in content);
-                    while !paths_content.is_empty() {
-                        let path: LitStr = paths_content.parse()?;
-                        step.artifact_paths.push(path);
-                        if paths_content.peek(Token![,]) {
-                            paths_content.parse::<Token![,]>()?;
-                        }
-                    }
+                    ArtifactPathEntry::parse_field(&content, &mut step.artifact_paths)?;
                 }
                 "agents" => {
                     let agents_content;
@@ -2794,7 +3543,7 @@ impl StepDef {
                     while !agents_content.is_empty() {
                         let agent_key: Ident = agents_content.parse()?;
                         agents_content.parse::<Token![:]>()?;
-                        let agent_value: LitStr = agents_content.parse()?;
+                        let agent_value = DynamicValue::parse(&agents_content)?;
                         step.agents.push((agent_key.to_string(), agent_value));
                         if agents_content.peek(Token![,]) {
                             agents_content.parse::<Token![,]>()?;
@@ -2813,8 +3562,7 @@ impl StepDef {
                     }
                 }
                 "condition" | "if" => {
-                    let condition: LitStr = content.parse()?;
-                    step.if_condition = Some(condition);
+                    step.if_condition = Some(DynamicValue::parse(&content)?);
                 }
                 "retry" => {
                     let retry_value = NestedValue::parse(&content)?;
@@ -2844,11 +3592,34 @@ impl StepDef {
                     step.allow_dependency_failure = val.value();
                 }
                 "plugins" => {
+                    if !step.extra_plugins.is_empty() {
+                        return Err(Error::new(
+                            field.span(),
+                            "cannot specify both `plugins` and `extra_plugins` on the same step",
+                        ));
+                    }
                     let plugins_content;
                     bracketed!(plugins_content in content);
                     while !plugins_content.is_empty() {
-                        let plugin = PluginConfigValue::parse(&plugins_content)?;
+                        let plugin = PluginConfigValue::parse_list_item(&plugins_content)?;
                         step.plugins.push(plugin);
+                        if plugins_content.peek(Token![,]) {
+                            plugins_content.parse::<Token![,]>()?;
+                        }
+                    }
+                }
+                "extra_plugins" => {
+                    if !step.plugins.is_empty() {
+                        return Err(Error::new(
+                            field.span(),
+                            "cannot specify both `plugins` and `extra_plugins` on the same step",
+                        ));
+                    }
+                    let plugins_content;
+                    bracketed!(plugins_content in content);
+                    while !plugins_content.is_empty() {
+                        let plugin = PluginConfigValue::parse_list_item(&plugins_content)?;
+                        step.extra_plugins.push(plugin);
                         if plugins_content.peek(Token![,]) {
                             plugins_content.parse::<Token![,]>()?;
                         }
@@ -2869,19 +3640,44 @@ impl StepDef {
         let verb =
             verb.ok_or_else(|| Error::new(step_span, "bazel_command requires 'verb' field"))?;
 
-        let has_dynamic = target_patterns.as_ref().is_some_and(|t| t.is_dynamic())
+        let has_dynamic = !startup_flags.is_empty()
+            || !dynamic_flags.is_empty()
+            || target_patterns.as_ref().is_some_and(|t| t.is_dynamic())
             || flags_value.as_ref().is_some_and(|f| f.is_dynamic())
-            || args.iter().any(|a| a.is_dynamic());
+            || args.iter().any(|a| a.needs_dynamic());
 
         if has_dynamic {
+            if let Some(t) = target_patterns.as_ref().and_then(|t| t.as_literal())
+                && validate_targets
+                && !t.is_empty()
+            {
+                if let Err(e) = Self::validate_target_patterns(t) {
+                    return Err(Error::new(target_patterns_span.unwrap_or(step_span), e));
+                }
+                if let Ok((workspace, script_dir)) = bazel::find_bazel_workspace_and_script_dir() {
+                    let current_pkg = targets::get_current_package(&workspace, &script_dir);
+                    let target_args: Vec<&str> = t.split_whitespace().collect();
+                    if let Err(e) = bazel::fast_validate_targets(
+                        &target_args,
+                        &workspace,
+                        current_pkg.as_deref(),
+                    ) {
+                        return Err(Error::new(target_patterns_span.unwrap_or(step_span), e));
+                    }
+                }
+            }
             step.commands
                 .push(CommandValue::from_dynamic_bazel_with_overrides(
+                    startup_flags,
                     verb.clone(),
                     flags_value,
                     extra_flags.clone(),
+                    dynamic_flags,
                     target_patterns,
                     args,
                     bep_overrides,
+                    cmd_env,
+                    validate_targets,
                 ));
         } else {
             let target_str = target_patterns
@@ -2955,7 +3751,8 @@ impl StepDef {
             all_custom_verbs.extend(step_custom_verbs);
             let bazel_expr =
                 BazelExpr::from_lit_str(&lit, validate_targets, dry_run, &all_custom_verbs)?
-                    .with_bep_overrides(bep_overrides);
+                    .with_bep_overrides(bep_overrides)
+                    .with_env(cmd_env);
             step.commands.push(CommandValue::from_bazel(bazel_expr));
         }
 
@@ -2989,15 +3786,44 @@ impl StepDef {
         let cmd_content;
         braced!(cmd_content in cmds_content);
 
+        let (cmd, _bep_index) = Self::parse_structured_bazel_body(
+            &cmd_content,
+            verb,
+            cmd_ident.span(),
+            step_span,
+            validate_targets_default,
+            dry_run_default,
+            pipeline_custom_verbs,
+            step_custom_verbs,
+        )?;
+        Ok(cmd)
+    }
+
+    #[cfg(feature = "bazel")]
+    #[allow(clippy::too_many_arguments)]
+    fn parse_structured_bazel_body(
+        cmd_content: ParseStream,
+        verb: Option<String>,
+        ident_span: proc_macro2::Span,
+        step_span: proc_macro2::Span,
+        validate_targets_default: bool,
+        dry_run_default: bool,
+        pipeline_custom_verbs: &[String],
+        step_custom_verbs: &[String],
+    ) -> Result<(CommandValue, usize)> {
         let mut cmd_verb = verb;
+        let mut startup_flags: Vec<String> = Vec::new();
         let mut target_patterns: Option<DynamicValue> = None;
         let mut target_patterns_span: Option<proc_macro2::Span> = None;
         let mut flags_value: Option<DynamicValue> = None;
         let mut extra_flags: Vec<String> = Vec::new();
-        let mut cmd_args: Vec<DynamicValue> = Vec::new();
+        let mut dynamic_flags: Vec<BazelFlagItem> = Vec::new();
+        let mut cmd_args: Vec<BazelArgItem> = Vec::new();
         let mut cmd_validate_targets = validate_targets_default;
         let mut cmd_dry_run = dry_run_default;
         let mut bep_overrides = BazelBepOverrides::default();
+        let mut cmd_env: Option<CmdEnvSpec> = None;
+        let mut bep_index: usize = 0;
 
         while !cmd_content.is_empty() {
             let cmd_field: Ident = cmd_content.parse()?;
@@ -3014,24 +3840,70 @@ impl StepDef {
                     let v: LitStr = cmd_content.parse()?;
                     cmd_verb = Some(v.value());
                 }
-                "target_patterns" => {
+                "startup_flags" => {
+                    if cmd_content.peek(syn::token::Bracket) {
+                        let sf_content;
+                        bracketed!(sf_content in cmd_content);
+                        while !sf_content.is_empty() {
+                            let f: LitStr = sf_content.parse()?;
+                            startup_flags.push(f.value());
+                            if sf_content.peek(Token![,]) {
+                                sf_content.parse::<Token![,]>()?;
+                            }
+                        }
+                    } else {
+                        let f: LitStr = cmd_content.parse()?;
+                        startup_flags.push(f.value());
+                    }
+                }
+                "cmd_env" | "env" => {
+                    cmd_env = Some(CmdEnvSpec::parse(&cmd_content)?);
+                }
+                "target_patterns" | "query" => {
                     target_patterns_span = Some(cmd_field.span());
                     target_patterns = Some(DynamicValue::parse(&cmd_content)?);
+                }
+                "target_pattern_file" => {
+                    let tpf = DynamicValue::parse(&cmd_content)?;
+                    match tpf {
+                        DynamicValue::Literal(s) => {
+                            extra_flags.push(format!("--target_pattern_file={s}"));
+                        }
+                        other => {
+                            let inner = other.to_tokens();
+                            let expr: syn::Expr = syn::parse_quote! {
+                                format!("--target_pattern_file={}", #inner)
+                            };
+                            dynamic_flags.push(BazelFlagItem::Value(DynamicValue::Runtime(expr)));
+                        }
+                    }
                 }
                 "flags" => {
                     if cmd_content.peek(syn::token::Bracket) {
                         let flags_content;
                         bracketed!(flags_content in cmd_content);
-                        let mut flag_parts: Vec<String> = Vec::new();
+                        let mut parsed: Vec<BazelFlagItem> = Vec::new();
                         while !flags_content.is_empty() {
-                            let flag: LitStr = flags_content.parse()?;
-                            flag_parts.push(flag.value());
+                            parsed.push(BazelFlagItem::parse(&flags_content)?);
                             if flags_content.peek(Token![,]) {
                                 flags_content.parse::<Token![,]>()?;
                             }
                         }
-                        let joined = flag_parts.join(" ");
-                        flags_value = Some(DynamicValue::Literal(joined));
+                        let all_lit = parsed
+                            .iter()
+                            .all(|f| matches!(f, BazelFlagItem::Value(DynamicValue::Literal(_))));
+                        if all_lit {
+                            let joined: Vec<String> = parsed
+                                .into_iter()
+                                .filter_map(|f| match f {
+                                    BazelFlagItem::Value(DynamicValue::Literal(s)) => Some(s),
+                                    _ => None,
+                                })
+                                .collect();
+                            flags_value = Some(DynamicValue::Literal(joined.join(" ")));
+                        } else {
+                            dynamic_flags.extend(parsed);
+                        }
                     } else {
                         flags_value = Some(DynamicValue::parse(&cmd_content)?);
                     }
@@ -3112,21 +3984,12 @@ impl StepDef {
                     let val: syn::LitBool = cmd_content.parse()?;
                     bep_overrides.set_execution_log_compact_file_path = Some(val.value());
                 }
+                "bep_index" => {
+                    let val: syn::LitInt = cmd_content.parse()?;
+                    bep_index = val.base10_parse()?;
+                }
                 "args" => {
-                    if cmd_content.peek(syn::token::Bracket) {
-                        let args_content;
-                        bracketed!(args_content in cmd_content);
-                        while !args_content.is_empty() {
-                            let arg = DynamicValue::parse(&args_content)?;
-                            cmd_args.push(arg);
-                            if args_content.peek(Token![,]) {
-                                args_content.parse::<Token![,]>()?;
-                            }
-                        }
-                    } else {
-                        let arg = DynamicValue::parse(&cmd_content)?;
-                        cmd_args.push(arg);
-                    }
+                    BazelArgItem::parse_field(&cmd_content, &mut cmd_args)?;
                 }
                 other => {
                     return Err(Error::new(
@@ -3144,20 +4007,42 @@ impl StepDef {
         }
 
         let verb = cmd_verb
-            .ok_or_else(|| Error::new(cmd_ident.span(), "bazel_command requires 'verb' field"))?;
+            .ok_or_else(|| Error::new(ident_span, "bazel_command requires 'verb' field"))?;
 
-        let has_dynamic = target_patterns.as_ref().is_some_and(|t| t.is_dynamic())
+        let is_query = verb == "query";
+        if is_query {
+            cmd_validate_targets = false;
+        }
+
+        let has_dynamic = is_query
+            || !startup_flags.is_empty()
+            || !dynamic_flags.is_empty()
+            || target_patterns.as_ref().is_some_and(|t| t.is_dynamic())
             || flags_value.as_ref().is_some_and(|f| f.is_dynamic())
-            || cmd_args.iter().any(|a| a.is_dynamic());
+            || cmd_args.iter().any(|a| a.needs_dynamic());
 
         if has_dynamic {
-            Ok(CommandValue::from_dynamic_bazel_with_overrides(
-                verb.clone(),
-                flags_value,
-                extra_flags.clone(),
-                target_patterns,
-                cmd_args,
-                bep_overrides,
+            if let Some(t) = target_patterns.as_ref().and_then(|t| t.as_literal())
+                && cmd_validate_targets
+                && !t.is_empty()
+                && let Err(e) = Self::validate_target_patterns(t)
+            {
+                return Err(Error::new(target_patterns_span.unwrap_or(step_span), e));
+            }
+            Ok((
+                CommandValue::from_dynamic_bazel_with_overrides(
+                    startup_flags,
+                    verb.clone(),
+                    flags_value,
+                    extra_flags.clone(),
+                    dynamic_flags,
+                    target_patterns,
+                    cmd_args,
+                    bep_overrides,
+                    cmd_env,
+                    cmd_validate_targets,
+                ),
+                bep_index,
             ))
         } else {
             let target_str = target_patterns
@@ -3222,8 +4107,9 @@ impl StepDef {
                 cmd_dry_run,
                 &all_custom_verbs,
             )?
-            .with_bep_overrides(bep_overrides);
-            Ok(CommandValue::from_bazel(bazel_expr))
+            .with_bep_overrides(bep_overrides)
+            .with_env(cmd_env);
+            Ok((CommandValue::from_bazel(bazel_expr), bep_index))
         }
     }
 
@@ -3279,7 +4165,7 @@ impl StepDef {
     fn parse_block_fluent(input: ParseStream) -> Result<Self> {
         let content;
         syn::parenthesized!(content in input);
-        let prompt: LitStr = content.parse()?;
+        let prompt = DynamicValue::parse(&content)?;
         let mut step = BlockStepDef::new(prompt);
 
         while input.peek(Token![.]) {
@@ -3294,7 +4180,10 @@ impl StepDef {
                 }
                 "depends_on" => {
                     let dep: LitStr = args.parse()?;
-                    step.depends_on.push((dep.value(), dep.span()));
+                    step.depends_on.push(DependsOnEntry::String(
+                        DynamicValue::Literal(dep.value()),
+                        dep.span(),
+                    ));
                 }
                 "allowed_teams" => {
                     let team: LitStr = args.parse()?;
@@ -3321,8 +4210,7 @@ impl StepDef {
                     step.if_condition = Some(condition);
                 }
                 "prompt" => {
-                    let p: LitStr = args.parse()?;
-                    step.prompt_text = Some(p);
+                    step.prompt_text = Some(DynamicValue::parse(&args)?);
                 }
                 "allow_dependency_failure" => {
                     step.allow_dependency_failure = true;
@@ -3356,22 +4244,17 @@ impl StepDef {
 
             match strip_raw_ident(&field.to_string()) {
                 "block" => {
-                    let prompt: LitStr = content.parse()?;
-                    step.prompt = Some(prompt);
+                    step.prompt = Some(DynamicValue::parse(&content)?);
                 }
                 "key" => {
                     step.key = Some(KeyValue::parse(&content)?);
                 }
                 "depends_on" => {
-                    let deps_content;
-                    bracketed!(deps_content in content);
-                    while !deps_content.is_empty() {
-                        let dep: LitStr = deps_content.parse()?;
-                        step.depends_on.push((dep.value(), dep.span()));
-                        if deps_content.peek(Token![,]) {
-                            deps_content.parse::<Token![,]>()?;
-                        }
-                    }
+                    DependsOnEntry::parse_field(
+                        &content,
+                        &mut step.depends_on,
+                        &mut step.explicit_empty_depends_on,
+                    )?;
                 }
                 "fields" => {
                     let fields_content;
@@ -3428,8 +4311,7 @@ impl StepDef {
                     step.if_condition = Some(condition);
                 }
                 "prompt" => {
-                    let p: LitStr = content.parse()?;
-                    step.prompt_text = Some(p);
+                    step.prompt_text = Some(DynamicValue::parse(&content)?);
                 }
                 "allow_dependency_failure" => {
                     let val: syn::LitBool = content.parse()?;
@@ -3918,8 +4800,7 @@ impl StepDef {
                     step.key = Some(KeyValue::parse(&args)?);
                 }
                 "depends_on" => {
-                    let dep: LitStr = args.parse()?;
-                    step.depends_on.push((dep.value(), dep.span()));
+                    step.depends_on.push(DependsOnEntry::parse(&args)?);
                 }
                 "steps" => {
                     let nested;
@@ -3998,15 +4879,12 @@ impl StepDef {
                     step.key = Some(KeyValue::parse(&content)?);
                 }
                 "depends_on" => {
-                    let deps_content;
-                    bracketed!(deps_content in content);
-                    while !deps_content.is_empty() {
-                        let dep: LitStr = deps_content.parse()?;
-                        step.depends_on.push((dep.value(), dep.span()));
-                        if deps_content.peek(Token![,]) {
-                            deps_content.parse::<Token![,]>()?;
-                        }
-                    }
+                    let mut explicit_empty = false;
+                    DependsOnEntry::parse_field(
+                        &content,
+                        &mut step.depends_on,
+                        &mut explicit_empty,
+                    )?;
                 }
                 "steps" => {
                     let nested;
@@ -4084,6 +4962,9 @@ impl ToTokens for StepDef {
             StepDef::Input(i) => i.to_tokens_inner(),
             StepDef::Trigger(t) => t.to_tokens_inner(),
             StepDef::Group(g) => g.to_tokens_inner(),
+            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
+                quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
+            }
         };
         tokens.extend(step_tokens);
     }
@@ -4091,6 +4972,7 @@ impl ToTokens for StepDef {
 
 impl StepDef {
     /// Generate tokens for this step as a GroupStepsItem (used for nested steps in groups)
+    #[allow(dead_code)]
     fn to_group_step_tokens(&self) -> TokenStream2 {
         match self {
             StepDef::Command(c) => c.to_group_step_tokens(),
@@ -4101,13 +4983,16 @@ impl StepDef {
             StepDef::Group(_) => {
                 quote! { compile_error!("Groups cannot be nested inside other groups") }
             }
+            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
+                quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
+            }
         }
     }
 
     /// Generate tokens for this step with default plugins merged in
     fn to_tokens_with_default_plugins_and_bazel_config(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
         match self {
@@ -4121,13 +5006,16 @@ impl StepDef {
             StepDef::Group(g) => {
                 g.to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config)
             }
+            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
+                quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
+            }
         }
     }
 
     /// Generate tokens for this step as a GroupStepsItem with default plugins
     fn to_group_step_tokens_with_default_plugins_and_bazel_config(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
         match self {
@@ -4141,6 +5029,134 @@ impl StepDef {
             StepDef::Trigger(t) => t.to_group_step_tokens(),
             StepDef::Group(_) => {
                 quote! { compile_error!("Groups cannot be nested inside other groups") }
+            }
+            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
+                quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
+            }
+        }
+    }
+
+    /// Emit a statement appending this step (or splice/if/for) into `__steps`.
+    fn to_push_tokens_with_default_plugins_and_bazel_config(
+        &self,
+        default_plugins: &[PluginConfigValue],
+        bazel_config: BazelCodegenConfig,
+    ) -> TokenStream2 {
+        match self {
+            StepDef::Splice(expr) => {
+                quote! { __steps.extend((#expr).into_iter().map(::std::convert::Into::into)); }
+            }
+            StepDef::Conditional {
+                cond,
+                then_steps,
+                else_steps,
+            } => {
+                let then_stmts: Vec<TokenStream2> = then_steps
+                    .iter()
+                    .map(|s| {
+                        s.to_push_tokens_with_default_plugins_and_bazel_config(
+                            default_plugins,
+                            bazel_config,
+                        )
+                    })
+                    .collect();
+                if else_steps.is_empty() {
+                    quote! { if #cond { #(#then_stmts)* } }
+                } else {
+                    let else_stmts: Vec<TokenStream2> = else_steps
+                        .iter()
+                        .map(|s| {
+                            s.to_push_tokens_with_default_plugins_and_bazel_config(
+                                default_plugins,
+                                bazel_config,
+                            )
+                        })
+                        .collect();
+                    quote! { if #cond { #(#then_stmts)* } else { #(#else_stmts)* } }
+                }
+            }
+            StepDef::ForLoop { pat, iter, body } => {
+                let body_stmts: Vec<TokenStream2> = body
+                    .iter()
+                    .map(|s| {
+                        s.to_push_tokens_with_default_plugins_and_bazel_config(
+                            default_plugins,
+                            bazel_config,
+                        )
+                    })
+                    .collect();
+                quote! { for #pat in #iter { #(#body_stmts)* } }
+            }
+            other => {
+                let item = other
+                    .to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config);
+                quote! { __steps.push(#item); }
+            }
+        }
+    }
+
+    /// Emit a statement appending this step (or splice/if/for) into a group's `__steps`.
+    fn to_group_push_tokens_with_default_plugins_and_bazel_config(
+        &self,
+        default_plugins: &[PluginConfigValue],
+        bazel_config: BazelCodegenConfig,
+    ) -> TokenStream2 {
+        match self {
+            StepDef::Splice(expr) => quote! {
+                for __item in #expr {
+                    __steps.push(
+                        ::std::convert::TryInto::try_into(__item)
+                            .expect("cannot splice a group step inside another group"),
+                    );
+                }
+            },
+            StepDef::Conditional {
+                cond,
+                then_steps,
+                else_steps,
+            } => {
+                let then_stmts: Vec<TokenStream2> = then_steps
+                    .iter()
+                    .map(|s| {
+                        s.to_group_push_tokens_with_default_plugins_and_bazel_config(
+                            default_plugins,
+                            bazel_config,
+                        )
+                    })
+                    .collect();
+                if else_steps.is_empty() {
+                    quote! { if #cond { #(#then_stmts)* } }
+                } else {
+                    let else_stmts: Vec<TokenStream2> = else_steps
+                        .iter()
+                        .map(|s| {
+                            s.to_group_push_tokens_with_default_plugins_and_bazel_config(
+                                default_plugins,
+                                bazel_config,
+                            )
+                        })
+                        .collect();
+                    quote! { if #cond { #(#then_stmts)* } else { #(#else_stmts)* } }
+                }
+            }
+            StepDef::ForLoop { pat, iter, body } => {
+                let body_stmts: Vec<TokenStream2> = body
+                    .iter()
+                    .map(|s| {
+                        s.to_group_push_tokens_with_default_plugins_and_bazel_config(
+                            default_plugins,
+                            bazel_config,
+                        )
+                    })
+                    .collect();
+                quote! { for #pat in #iter { #(#body_stmts)* } }
+            }
+            other => {
+                let item = other.to_group_step_tokens_with_default_plugins_and_bazel_config(
+                    default_plugins,
+                    bazel_config,
+                );
+                quote! { __steps.push(#item); }
             }
         }
     }
@@ -4221,17 +5237,134 @@ impl WaitStepDef {
 #[allow(clippy::large_enum_variant)]
 enum CommandSource {
     Shell(CmdExpr),
+    Runtime(syn::Expr),
+    Spread(syn::Expr, proc_macro2::Span),
     #[cfg(feature = "bazel")]
     Bazel(BazelExpr),
     #[cfg(feature = "bazel")]
     DynamicBazel {
+        startup_flags: Vec<String>,
         base_cmd: String,
         flags: Option<DynamicValue>,
         extra_flags: Vec<String>,
+        dynamic_flags: Vec<BazelFlagItem>,
         target: Option<DynamicValue>,
-        args: Vec<DynamicValue>,
+        args: Vec<BazelArgItem>,
         bep_overrides: BazelBepOverrides,
+        env: Option<CmdEnvSpec>,
+        validate_targets: bool,
     },
+}
+
+#[cfg(feature = "bazel")]
+#[derive(Clone)]
+enum BazelFlagItem {
+    Value(DynamicValue),
+    Spread(syn::Expr),
+}
+
+#[cfg(feature = "bazel")]
+impl BazelFlagItem {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(Token![..]) {
+            input.parse::<Token![..]>()?;
+            let expr: syn::Expr = input.parse()?;
+            Ok(Self::Spread(unwrap_runtime_expr(expr)))
+        } else {
+            Ok(Self::Value(DynamicValue::parse(input)?))
+        }
+    }
+}
+
+#[cfg(feature = "bazel")]
+#[derive(Clone)]
+enum BazelArgItem {
+    Value(DynamicValue),
+    Spread(syn::Expr),
+    ShellValue(DynamicValue),
+    ShellSpread(syn::Expr),
+}
+
+#[cfg(feature = "bazel")]
+fn unwrap_runtime_expr(expr: syn::Expr) -> syn::Expr {
+    if let syn::Expr::Macro(ref mac) = expr
+        && mac.mac.path.is_ident("runtime")
+        && let Ok(inner) = mac.mac.parse_body::<syn::Expr>()
+    {
+        return inner;
+    }
+    expr
+}
+
+#[cfg(feature = "bazel")]
+fn try_unwrap_shell_macro(expr: &syn::Expr) -> Option<Result<DynamicValue>> {
+    if let syn::Expr::Macro(mac) = expr
+        && mac.mac.path.is_ident("shell")
+    {
+        return Some(mac.mac.parse_body_with(DynamicValue::parse));
+    }
+    None
+}
+
+#[cfg(feature = "bazel")]
+impl BazelArgItem {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(Token![..]) {
+            input.parse::<Token![..]>()?;
+            let expr: syn::Expr = input.parse()?;
+            if let syn::Expr::Macro(ref mac) = expr
+                && mac.mac.path.is_ident("shell")
+            {
+                let inner = mac.mac.parse_body::<syn::Expr>()?;
+                return Ok(Self::ShellSpread(unwrap_runtime_expr(inner)));
+            }
+            return Ok(Self::Spread(unwrap_runtime_expr(expr)));
+        }
+        if input.peek(LitStr) {
+            let lit: LitStr = input.parse()?;
+            return Ok(Self::Value(DynamicValue::Literal(lit.value())));
+        }
+        let expr: syn::Expr = input.parse()?;
+        if let Some(res) = try_unwrap_shell_macro(&expr) {
+            return Ok(Self::ShellValue(res?));
+        }
+        Ok(Self::Value(DynamicValue::from_expr(expr)))
+    }
+
+    fn parse_field(input: ParseStream, out: &mut Vec<Self>) -> Result<()> {
+        if input.peek(syn::token::Bracket) {
+            let args_content;
+            bracketed!(args_content in input);
+            while !args_content.is_empty() {
+                out.push(Self::parse(&args_content)?);
+                if args_content.peek(Token![,]) {
+                    args_content.parse::<Token![,]>()?;
+                }
+            }
+        } else {
+            out.push(Self::parse(input)?);
+        }
+        Ok(())
+    }
+
+    fn needs_dynamic(&self) -> bool {
+        match self {
+            Self::Value(DynamicValue::Literal(s)) => {
+                // Route literal args containing spaces/quotes/$ through DynamicBazel so they get
+                // shell-quoted and `$`-escaped instead of split by BazelExpr::from_lit_str.
+                let inert = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+                s.is_empty() || !s.chars().all(inert)
+            }
+            _ => true,
+        }
+    }
+
+    fn as_literal(&self) -> Option<&str> {
+        match self {
+            Self::Value(DynamicValue::Literal(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -4524,27 +5657,44 @@ impl CommandValue {
         Self(CommandSource::Shell(cmd))
     }
 
+    fn from_runtime(expr: syn::Expr) -> Self {
+        Self(CommandSource::Runtime(expr))
+    }
+
+    fn from_spread(expr: syn::Expr, span: proc_macro2::Span) -> Self {
+        Self(CommandSource::Spread(expr, span))
+    }
+
     #[cfg(feature = "bazel")]
     fn from_bazel(bazel: BazelExpr) -> Self {
         Self(CommandSource::Bazel(bazel))
     }
 
     #[cfg(feature = "bazel")]
+    #[allow(clippy::too_many_arguments)]
     fn from_dynamic_bazel_with_overrides(
+        startup_flags: Vec<String>,
         base_cmd: String,
         flags: Option<DynamicValue>,
         extra_flags: Vec<String>,
+        dynamic_flags: Vec<BazelFlagItem>,
         target: Option<DynamicValue>,
-        args: Vec<DynamicValue>,
+        args: Vec<BazelArgItem>,
         bep_overrides: BazelBepOverrides,
+        env: Option<CmdEnvSpec>,
+        validate_targets: bool,
     ) -> Self {
         Self(CommandSource::DynamicBazel {
+            startup_flags,
             base_cmd,
             flags,
             extra_flags,
+            dynamic_flags,
             target,
             args,
             bep_overrides,
+            env,
+            validate_targets,
         })
     }
 
@@ -4553,10 +5703,12 @@ impl CommandValue {
     fn get_command_string(&self) -> String {
         match &self.0 {
             CommandSource::Shell(cmd) => cmd.command.clone(),
+            CommandSource::Runtime(_) | CommandSource::Spread(..) => String::new(),
             #[cfg(feature = "bazel")]
             CommandSource::Bazel(bazel) => format!("bazel {}", bazel.command),
             #[cfg(feature = "bazel")]
             CommandSource::DynamicBazel {
+                startup_flags,
                 base_cmd,
                 flags,
                 extra_flags,
@@ -4564,6 +5716,7 @@ impl CommandValue {
                 args,
                 ..
             } => {
+                let startup_str = startup_flags.join(" ");
                 let flags_str = match flags {
                     Some(DynamicValue::Literal(s)) => s.clone(),
                     Some(_) => "<dynamic-flags>".to_string(),
@@ -4580,21 +5733,23 @@ impl CommandValue {
                 } else {
                     let arg_strs: Vec<String> = args
                         .iter()
-                        .map(|a| match a {
-                            DynamicValue::Literal(s) => s.clone(),
-                            _ => "<dynamic-arg>".to_string(),
+                        .map(|a| match a.as_literal() {
+                            Some(s) => s.to_string(),
+                            None => "<dynamic-arg>".to_string(),
                         })
                         .collect();
                     format!("-- {}", arg_strs.join(" "))
                 };
-                format!(
-                    "bazel {} {} {} {}",
+                [
+                    "bazel",
+                    startup_str.as_str(),
                     base_cmd.trim(),
-                    flags_str,
-                    target_str,
-                    args_str
-                )
-                .split_whitespace()
+                    flags_str.as_str(),
+                    target_str.as_str(),
+                    args_str.as_str(),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ")
             }
@@ -4605,6 +5760,7 @@ impl CommandValue {
     fn get_command_name(&self) -> String {
         match &self.0 {
             CommandSource::Shell(cmd) => cmd.command_name.clone(),
+            CommandSource::Runtime(_) | CommandSource::Spread(..) => String::new(),
             #[cfg(feature = "bazel")]
             CommandSource::Bazel(_) => "bazel".to_string(),
             #[cfg(feature = "bazel")]
@@ -4617,6 +5773,7 @@ impl CommandValue {
     fn get_undefined_vars(&self) -> &[String] {
         match &self.0 {
             CommandSource::Shell(cmd) => &cmd.undefined_vars,
+            CommandSource::Runtime(_) | CommandSource::Spread(..) => &[],
             #[cfg(feature = "bazel")]
             CommandSource::Bazel(bazel) => &bazel.undefined_vars,
             #[cfg(feature = "bazel")]
@@ -4628,6 +5785,8 @@ impl CommandValue {
     fn span(&self) -> proc_macro2::Span {
         match &self.0 {
             CommandSource::Shell(cmd) => cmd.span,
+            CommandSource::Runtime(_) => proc_macro2::Span::call_site(),
+            CommandSource::Spread(_, span) => *span,
             #[cfg(feature = "bazel")]
             CommandSource::Bazel(bazel) => bazel.span,
             #[cfg(feature = "bazel")]
@@ -4639,7 +5798,9 @@ impl CommandValue {
     #[allow(dead_code)]
     fn is_bazel(&self) -> bool {
         match &self.0 {
-            CommandSource::Shell(_) => false,
+            CommandSource::Shell(_) | CommandSource::Runtime(_) | CommandSource::Spread(..) => {
+                false
+            }
             #[cfg(feature = "bazel")]
             CommandSource::Bazel(_) => true,
             #[cfg(feature = "bazel")]
@@ -4651,6 +5812,7 @@ impl CommandValue {
     #[allow(dead_code)]
     fn is_runtime(&self) -> bool {
         match &self.0 {
+            CommandSource::Runtime(_) | CommandSource::Spread(..) => true,
             #[cfg(feature = "bazel")]
             CommandSource::DynamicBazel { .. } => true,
             _ => false,
@@ -4662,7 +5824,7 @@ impl CommandValue {
     #[allow(dead_code)]
     fn bazel_verb(&self) -> Option<&str> {
         match &self.0 {
-            CommandSource::Shell(_) => None,
+            CommandSource::Shell(_) | CommandSource::Runtime(_) | CommandSource::Spread(..) => None,
             CommandSource::Bazel(bazel) => Some(&bazel.verb),
             CommandSource::DynamicBazel { base_cmd, .. } => Some(base_cmd.trim()),
         }
@@ -4700,7 +5862,7 @@ impl CommandValue {
                     .collect();
                 let flags_str = flags.join(" ");
 
-                if targets_str.is_empty() && flags_str.is_empty() {
+                let base = if targets_str.is_empty() && flags_str.is_empty() {
                     quote! { #cmd_string.to_string() }
                 } else {
                     quote! {
@@ -4710,61 +5872,151 @@ impl CommandValue {
                             #cmd_string.to_string()
                         }
                     }
+                };
+                match &bazel.env {
+                    Some(env_spec) => env_spec.wrap_tokens(base, true),
+                    None => base,
                 }
             }
             CommandSource::DynamicBazel {
+                startup_flags,
                 base_cmd,
                 flags,
                 extra_flags,
+                dynamic_flags,
                 target,
                 args,
                 bep_overrides,
+                env,
+                validate_targets,
             } => {
                 let verb = base_cmd.trim();
                 let effective = bep_overrides.apply(bazel_config);
                 let flags_var = format!("__flags_{}", cmd_idx);
                 let target_var = format!("__target_{}", cmd_idx);
 
-                let (flags_validation, flags_tokens) = match flags {
-                    Some(dv) if extra_flags.is_empty() => {
-                        dv.to_tokens_with_flags_validation(verb, &flags_var)
-                    }
-                    Some(dv) => {
-                        let extra_joined = extra_flags.join(" ");
-                        let flags_ident =
-                            syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
-                        let inner = dv.to_tokens();
-                        let validation = quote! {
-                            let #flags_ident = {
-                                let __dyn: String = (#inner).to_string();
-                                let __val: String = if __dyn.is_empty() {
-                                    #extra_joined.to_string()
-                                } else {
-                                    format!("{} {}", __dyn, #extra_joined)
+                let (flags_validation, flags_tokens) = if !dynamic_flags.is_empty() {
+                    let flags_ident = syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
+                    let base_push = match flags {
+                        Some(dv) => {
+                            let inner = dv.to_tokens();
+                            quote! {
+                                let __base_f: String = (#inner).to_string();
+                                if !__base_f.is_empty() {
+                                    __flag_parts.push(__base_f);
+                                }
+                            }
+                        }
+                        None => quote! {},
+                    };
+                    let dyn_pushes: Vec<TokenStream2> = dynamic_flags
+                        .iter()
+                        .map(|item| match item {
+                            BazelFlagItem::Value(dv) => {
+                                let inner = dv.to_tokens();
+                                quote! {
+                                    let __f: String = (#inner).to_string();
+                                    if !__f.is_empty() {
+                                        __flag_parts.push(__f);
+                                    }
+                                }
+                            }
+                            BazelFlagItem::Spread(expr) => {
+                                quote! {
+                                    for __f in #expr {
+                                        let __s: String = ::std::string::ToString::to_string(&__f);
+                                        if !__s.is_empty() {
+                                            __flag_parts.push(__s);
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .collect();
+                    let extra_pushes: Vec<TokenStream2> = extra_flags
+                        .iter()
+                        .map(|f| quote! { __flag_parts.push(#f.to_string()); })
+                        .collect();
+                    let validation = quote! {
+                        let #flags_ident = {
+                            let mut __flag_parts: Vec<String> = Vec::new();
+                            #base_push
+                            #(#dyn_pushes)*
+                            #(#extra_pushes)*
+                            let __val: String = __flag_parts.join(" ");
+                            if !__val.is_empty() {
+                                ::rust_buildkite::validation::validate_flags_str(#verb, &__val);
+                            }
+                            __val
+                        };
+                    };
+                    (validation, quote! { #flags_ident })
+                } else {
+                    match flags {
+                        Some(dv) if extra_flags.is_empty() => {
+                            dv.to_tokens_with_flags_validation(verb, &flags_var)
+                        }
+                        Some(dv) => {
+                            let extra_joined = extra_flags.join(" ");
+                            let flags_ident =
+                                syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
+                            let inner = dv.to_tokens();
+                            let validation = quote! {
+                                let #flags_ident = {
+                                    let __dyn: String = (#inner).to_string();
+                                    let __val: String = if __dyn.is_empty() {
+                                        #extra_joined.to_string()
+                                    } else {
+                                        format!("{} {}", __dyn, #extra_joined)
+                                    };
+                                    ::rust_buildkite::validation::validate_flags_str(#verb, &__val);
+                                    __val
                                 };
-                                ::rust_buildkite::validation::validate_flags_str(#verb, &__val);
-                                __val
                             };
-                        };
-                        (validation, quote! { #flags_ident })
-                    }
-                    None if !extra_flags.is_empty() => {
-                        let joined = extra_flags.join(" ");
-                        let flags_ident =
-                            syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
-                        let validation = quote! {
-                            let #flags_ident = {
-                                let __val: String = #joined.to_string();
-                                ::rust_buildkite::validation::validate_flags_str(#verb, &__val);
-                                __val
+                            (validation, quote! { #flags_ident })
+                        }
+                        None if !extra_flags.is_empty() => {
+                            let joined = extra_flags.join(" ");
+                            let flags_ident =
+                                syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
+                            let validation = quote! {
+                                let #flags_ident = {
+                                    let __val: String = #joined.to_string();
+                                    ::rust_buildkite::validation::validate_flags_str(#verb, &__val);
+                                    __val
+                                };
                             };
-                        };
-                        (validation, quote! { #flags_ident })
+                            (validation, quote! { #flags_ident })
+                        }
+                        None => (quote! {}, quote! { "" }),
                     }
-                    None => (quote! {}, quote! { "" }),
                 };
 
                 let (target_validation, target_tokens) = match target {
+                    Some(dv) if verb == "query" => {
+                        let inner = dv.to_tokens();
+                        let target_ident =
+                            syn::Ident::new(&target_var, proc_macro2::Span::call_site());
+                        (
+                            quote! {
+                                let #target_ident = ::rust_buildkite::cmd_env::quote_buildkite_arg(
+                                    &::std::string::ToString::to_string(&#inner),
+                                );
+                            },
+                            quote! { #target_ident },
+                        )
+                    }
+                    Some(dv) if !*validate_targets => {
+                        let inner = dv.to_tokens();
+                        let target_ident =
+                            syn::Ident::new(&target_var, proc_macro2::Span::call_site());
+                        (
+                            quote! {
+                                let #target_ident: String = (#inner).to_string();
+                            },
+                            quote! { #target_ident },
+                        )
+                    }
                     Some(dv) => dv.to_tokens_with_target_validation(&target_var),
                     None => (quote! {}, quote! { "" }),
                 };
@@ -4772,14 +6024,54 @@ impl CommandValue {
                 let args_tokens = if args.is_empty() {
                     quote! { String::new() }
                 } else {
-                    let arg_exprs: Vec<TokenStream2> = args.iter().map(|a| a.to_tokens()).collect();
+                    let arg_pushes: Vec<TokenStream2> = args
+                        .iter()
+                        .map(|item| match item {
+                            BazelArgItem::Value(dv) => {
+                                let inner = dv.to_tokens();
+                                quote! {
+                                    __args.push(::rust_buildkite::cmd_env::quote_buildkite_arg(
+                                        &::std::string::ToString::to_string(&#inner),
+                                    ));
+                                }
+                            }
+                            BazelArgItem::Spread(expr) => {
+                                quote! {
+                                    for __a in #expr {
+                                        __args.push(::rust_buildkite::cmd_env::quote_buildkite_arg(
+                                            &::std::string::ToString::to_string(&__a),
+                                        ));
+                                    }
+                                }
+                            }
+                            BazelArgItem::ShellValue(dv) => {
+                                let inner = dv.to_tokens();
+                                quote! {
+                                    __args.push(::rust_buildkite::cmd_env::escape_buildkite_dollars(
+                                        &::std::string::ToString::to_string(&#inner),
+                                    ));
+                                }
+                            }
+                            BazelArgItem::ShellSpread(expr) => {
+                                quote! {
+                                    for __a in #expr {
+                                        __args.push(::rust_buildkite::cmd_env::escape_buildkite_dollars(
+                                            &::std::string::ToString::to_string(&__a),
+                                        ));
+                                    }
+                                }
+                            }
+                        })
+                        .collect();
                     quote! {
                         {
-                            let __args: Vec<String> = vec![
-                                "--".to_string(),
-                                #(ToString::to_string(&#arg_exprs)),*
-                            ];
-                            __args.join(" ")
+                            let mut __args: Vec<String> = Vec::new();
+                            #(#arg_pushes)*
+                            if __args.is_empty() {
+                                String::new()
+                            } else {
+                                format!("-- {}", __args.join(" "))
+                            }
                         }
                     }
                 };
@@ -4788,15 +6080,32 @@ impl CommandValue {
                     &format!("__args_{}", cmd_idx),
                     proc_macro2::Span::call_site(),
                 );
+                let startup_joined = startup_flags.join(" ");
                 let bep_suffix = bazel_runtime_flag_suffix(verb, effective, cmd_idx);
-                quote! {
+                let base = quote! {
                     {
                         #flags_validation
                         #target_validation
                         let #args_var = #args_tokens;
-                        format!("bazel {} {} {} {} {}", #base_cmd, #flags_tokens, #bep_suffix, #target_tokens, #args_var)
-                            .split_whitespace().collect::<Vec<_>>().join(" ")
+                        let __parts: [&str; 7] = [
+                            "bazel",
+                            #startup_joined,
+                            #verb,
+                            (#flags_tokens).as_ref(),
+                            #bep_suffix,
+                            (#target_tokens).as_ref(),
+                            #args_var.as_str(),
+                        ];
+                        __parts
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     }
+                };
+                match env {
+                    Some(env_spec) => env_spec.wrap_tokens(base, true),
+                    None => base,
                 }
             }
             _ => {
@@ -4812,7 +6121,9 @@ impl CommandValue {
                 let cmd_string = &cmd.command;
                 let cmd_name = &cmd.command_name;
 
-                if cmd_name.starts_with('/') || cmd_name.starts_with("./") || cmd_name.contains('/')
+                let base = if cmd_name.starts_with('/')
+                    || cmd_name.starts_with("./")
+                    || cmd_name.contains('/')
                 {
                     quote! {
                         {
@@ -4822,7 +6133,17 @@ impl CommandValue {
                     }
                 } else {
                     quote! { #cmd_string.to_string() }
+                };
+                match &cmd.env {
+                    Some(env_spec) => env_spec.wrap_tokens(base, false),
+                    None => base,
                 }
+            }
+            CommandSource::Runtime(expr) => {
+                quote! { (#expr).to_string() }
+            }
+            CommandSource::Spread(_, _) => {
+                unreachable!("CommandSource::Spread is handled in commands_entries_to_tokens")
             }
             #[cfg(feature = "bazel")]
             _ => {
@@ -4833,22 +6154,516 @@ impl CommandValue {
     }
 }
 
+#[derive(Clone)]
+enum DependsOnEntry {
+    String(DynamicValue, proc_macro2::Span),
+    Object {
+        step: DynamicValue,
+        span: proc_macro2::Span,
+        allow_failure: bool,
+    },
+    Spread(Box<syn::Expr>, proc_macro2::Span),
+    Runtime(Box<syn::Expr>, proc_macro2::Span),
+}
+
+impl DependsOnEntry {
+    fn step(&self) -> Option<&str> {
+        match self {
+            DependsOnEntry::String(DynamicValue::Literal(s), _)
+            | DependsOnEntry::Object {
+                step: DynamicValue::Literal(s),
+                ..
+            } => Some(s),
+            _ => None,
+        }
+    }
+
+    fn span(&self) -> proc_macro2::Span {
+        match self {
+            DependsOnEntry::String(_, span)
+            | DependsOnEntry::Object { span, .. }
+            | DependsOnEntry::Spread(_, span)
+            | DependsOnEntry::Runtime(_, span) => *span,
+        }
+    }
+
+    /// Parses either `runtime!(expr)` or `[item, ..spread, ...]`.
+    fn parse_field(
+        input: ParseStream,
+        out: &mut Vec<DependsOnEntry>,
+        explicit_empty: &mut bool,
+    ) -> Result<()> {
+        if input.peek(Ident) {
+            let ident: Ident = input.parse()?;
+            if ident == "runtime" {
+                input.parse::<Token![!]>()?;
+                let rt_content;
+                syn::parenthesized!(rt_content in input);
+                let expr: syn::Expr = rt_content.parse()?;
+                out.push(DependsOnEntry::Runtime(Box::new(expr), ident.span()));
+                return Ok(());
+            }
+            return Err(Error::new(
+                ident.span(),
+                format!("expected [...] or runtime!(...), got '{}'", ident),
+            ));
+        }
+        let deps_content;
+        bracketed!(deps_content in input);
+        if deps_content.is_empty() {
+            *explicit_empty = true;
+        }
+        while !deps_content.is_empty() {
+            if deps_content.peek(Token![..]) {
+                let dots: Token![..] = deps_content.parse()?;
+                let expr: syn::Expr = deps_content.parse()?;
+                out.push(DependsOnEntry::Spread(Box::new(expr), dots.spans[0]));
+            } else {
+                out.push(DependsOnEntry::parse(&deps_content)?);
+            }
+            if deps_content.peek(Token![,]) {
+                deps_content.parse::<Token![,]>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(syn::token::Brace) {
+            let obj;
+            braced!(obj in input);
+            let mut step: Option<(DynamicValue, proc_macro2::Span)> = None;
+            let mut allow_failure = false;
+            while !obj.is_empty() {
+                let key: Ident = obj.parse()?;
+                obj.parse::<Token![:]>()?;
+                match key.to_string().as_str() {
+                    "step" => {
+                        let span = obj.span();
+                        let val = DynamicValue::parse(&obj)?;
+                        step = Some((val, span));
+                    }
+                    "allow_failure" => {
+                        let lit: syn::LitBool = obj.parse()?;
+                        allow_failure = lit.value();
+                    }
+                    other => {
+                        return Err(Error::new(
+                            key.span(),
+                            format!(
+                                "unknown depends_on object field '{}'; expected 'step' or 'allow_failure'",
+                                other
+                            ),
+                        ));
+                    }
+                }
+                if obj.peek(Token![,]) {
+                    obj.parse::<Token![,]>()?;
+                }
+            }
+            let (step, span) = step.ok_or_else(|| {
+                Error::new(obj.span(), "depends_on object requires a 'step' field")
+            })?;
+            Ok(DependsOnEntry::Object {
+                step,
+                span,
+                allow_failure,
+            })
+        } else {
+            let span = input.span();
+            let val = DynamicValue::parse(input)?;
+            Ok(DependsOnEntry::String(val, span))
+        }
+    }
+
+    fn to_tokens(&self) -> TokenStream2 {
+        match self {
+            DependsOnEntry::String(s, _) => {
+                let s_tokens = s.to_tokens();
+                quote! { ::rust_buildkite::DependsOnListItem::String((#s_tokens).to_string()) }
+            }
+            DependsOnEntry::Object {
+                step,
+                allow_failure,
+                ..
+            } => {
+                let step_tokens = step.to_tokens();
+                quote! {
+                    ::rust_buildkite::DependsOnListItem::Object {
+                        step: Some((#step_tokens).to_string()),
+                        allow_failure: #allow_failure,
+                    }
+                }
+            }
+            DependsOnEntry::Spread(..) | DependsOnEntry::Runtime(..) => {
+                unreachable!("DependsOnEntry::Spread/Runtime must be emitted via list_tokens")
+            }
+        }
+    }
+
+    fn list_tokens(entries: &[DependsOnEntry], explicit_empty: bool) -> TokenStream2 {
+        if entries.is_empty() && !explicit_empty {
+            return quote! {};
+        }
+        if let [DependsOnEntry::Runtime(expr, _)] = entries {
+            return quote! {
+                .depends_on(::rust_buildkite::macro_support::IntoDependsOn::into_depends_on(#expr))
+            };
+        }
+        let has_spread = entries
+            .iter()
+            .any(|e| matches!(e, DependsOnEntry::Spread(..) | DependsOnEntry::Runtime(..)));
+        if !has_spread {
+            let deps: Vec<TokenStream2> = entries.iter().map(DependsOnEntry::to_tokens).collect();
+            return quote! {
+                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
+                    ::rust_buildkite::DependsOnList(vec![
+                        #(#deps),*
+                    ])
+                )))
+            };
+        }
+        let pushes: Vec<TokenStream2> = entries
+            .iter()
+            .map(|e| match e {
+                DependsOnEntry::Spread(expr, _) | DependsOnEntry::Runtime(expr, _) => quote! {
+                    __deps.extend(
+                        (#expr).into_iter().map(
+                            ::rust_buildkite::macro_support::IntoDependsOnItem::into_depends_on_item
+                        )
+                    );
+                },
+                other => {
+                    let item = other.to_tokens();
+                    quote! { __deps.push(#item); }
+                }
+            })
+            .collect();
+        quote! {
+            .depends_on({
+                let mut __deps: ::std::vec::Vec<::rust_buildkite::DependsOnListItem> =
+                    ::std::vec::Vec::new();
+                #(#pushes)*
+                if __deps.is_empty() {
+                    ::std::option::Option::None
+                } else {
+                    ::std::option::Option::Some(::rust_buildkite::DependsOn::DependsOnList(
+                        ::rust_buildkite::DependsOnList(__deps)
+                    ))
+                }
+            })
+        }
+    }
+}
+
+#[derive(Clone)]
+enum TimeoutValue {
+    Literal(syn::LitInt),
+    Runtime(Box<syn::Expr>),
+}
+
+impl TimeoutValue {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(Ident) {
+            let ident: Ident = input.parse()?;
+            if ident == "runtime" {
+                input.parse::<Token![!]>()?;
+                let rt_content;
+                syn::parenthesized!(rt_content in input);
+                let expr: syn::Expr = rt_content.parse()?;
+                return Ok(TimeoutValue::Runtime(Box::new(expr)));
+            }
+            return Err(Error::new(
+                ident.span(),
+                format!("expected integer literal or runtime!(...), got '{}'", ident),
+            ));
+        }
+        Ok(TimeoutValue::Literal(input.parse()?))
+    }
+
+    fn to_tokens(&self) -> TokenStream2 {
+        match self {
+            TimeoutValue::Literal(lit) => quote! {
+                .timeout_in_minutes(Some(::std::num::NonZeroU64::new(#lit).expect("timeout must be > 0")))
+            },
+            TimeoutValue::Runtime(expr) => quote! {
+                .timeout_in_minutes(
+                    ::rust_buildkite::macro_support::IntoTimeout::into_timeout(#expr)
+                )
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ConcurrencyValue {
+    Literal(syn::LitInt),
+    Runtime(Box<syn::Expr>),
+}
+
+impl ConcurrencyValue {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(Ident) {
+            let ident: Ident = input.parse()?;
+            if ident == "runtime" {
+                input.parse::<Token![!]>()?;
+                let rt_content;
+                syn::parenthesized!(rt_content in input);
+                let expr: syn::Expr = rt_content.parse()?;
+                return Ok(ConcurrencyValue::Runtime(Box::new(expr)));
+            }
+            return Err(Error::new(
+                ident.span(),
+                format!("expected integer literal or runtime!(...), got '{}'", ident),
+            ));
+        }
+        Ok(ConcurrencyValue::Literal(input.parse()?))
+    }
+
+    fn to_tokens(&self) -> TokenStream2 {
+        match self {
+            ConcurrencyValue::Literal(lit) => quote! { .concurrency(Some(#lit)) },
+            ConcurrencyValue::Runtime(expr) => quote! {
+                .concurrency(
+                    ::rust_buildkite::macro_support::IntoConcurrency::into_concurrency(#expr)
+                )
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ArtifactPathEntry {
+    Literal(LitStr),
+    Spread(Box<syn::Expr>),
+}
+
+impl ArtifactPathEntry {
+    fn parse_field(input: ParseStream, out: &mut Vec<ArtifactPathEntry>) -> Result<()> {
+        if input.peek(Ident) {
+            let ident: Ident = input.parse()?;
+            if ident == "runtime" {
+                input.parse::<Token![!]>()?;
+                let rt_content;
+                syn::parenthesized!(rt_content in input);
+                let expr: syn::Expr = rt_content.parse()?;
+                out.push(ArtifactPathEntry::Spread(Box::new(expr)));
+                return Ok(());
+            }
+            return Err(Error::new(
+                ident.span(),
+                format!("expected [...] or runtime!(...), got '{}'", ident),
+            ));
+        }
+        let paths_content;
+        bracketed!(paths_content in input);
+        while !paths_content.is_empty() {
+            if paths_content.peek(Token![..]) {
+                paths_content.parse::<Token![..]>()?;
+                let expr: syn::Expr = paths_content.parse()?;
+                out.push(ArtifactPathEntry::Spread(Box::new(expr)));
+            } else {
+                let path: LitStr = paths_content.parse()?;
+                out.push(ArtifactPathEntry::Literal(path));
+            }
+            if paths_content.peek(Token![,]) {
+                paths_content.parse::<Token![,]>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn list_tokens(entries: &[ArtifactPathEntry]) -> TokenStream2 {
+        if entries.is_empty() {
+            return quote! {};
+        }
+        let has_spread = entries
+            .iter()
+            .any(|e| matches!(e, ArtifactPathEntry::Spread(_)));
+        if !has_spread {
+            let paths: Vec<&LitStr> = entries
+                .iter()
+                .map(|e| match e {
+                    ArtifactPathEntry::Literal(l) => l,
+                    ArtifactPathEntry::Spread(_) => unreachable!(),
+                })
+                .collect();
+            return quote! {
+                .artifact_paths(Some(::rust_buildkite::CommandStepArtifactPaths::Array(vec![
+                    #(#paths.to_string()),*
+                ])))
+            };
+        }
+        let pushes: Vec<TokenStream2> = entries
+            .iter()
+            .map(|e| match e {
+                ArtifactPathEntry::Literal(l) => quote! { __paths.push(#l.to_string()); },
+                ArtifactPathEntry::Spread(expr) => quote! {
+                    __paths.extend((#expr).into_iter().map(|__p| __p.to_string()));
+                },
+            })
+            .collect();
+        quote! {
+            .artifact_paths({
+                let mut __paths: ::std::vec::Vec<::std::string::String> = ::std::vec::Vec::new();
+                #(#pushes)*
+                if __paths.is_empty() {
+                    ::std::option::Option::None
+                } else {
+                    ::std::option::Option::Some(
+                        ::rust_buildkite::CommandStepArtifactPaths::Array(__paths)
+                    )
+                }
+            })
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SoftFailExitStatusDef {
+    Integer(i64),
+    Any,
+}
+
+#[derive(Clone, Default)]
+enum SoftFailDef {
+    #[default]
+    None,
+    Bool(bool),
+    List(Vec<SoftFailExitStatusDef>),
+    Runtime(Box<syn::Expr>),
+}
+
+impl SoftFailDef {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(Ident) {
+            let ident: Ident = input.parse()?;
+            if ident == "runtime" {
+                input.parse::<Token![!]>()?;
+                let rt_content;
+                syn::parenthesized!(rt_content in input);
+                let expr: syn::Expr = rt_content.parse()?;
+                return Ok(SoftFailDef::Runtime(Box::new(expr)));
+            }
+            return Err(Error::new(
+                ident.span(),
+                format!("expected bool, [...], or runtime!(...), got '{}'", ident),
+            ));
+        }
+        if input.peek(syn::token::Bracket) {
+            let list;
+            bracketed!(list in input);
+            let mut entries = Vec::new();
+            while !list.is_empty() {
+                let obj;
+                braced!(obj in list);
+                let mut exit_status: Option<SoftFailExitStatusDef> = None;
+                while !obj.is_empty() {
+                    let key: Ident = obj.parse()?;
+                    obj.parse::<Token![:]>()?;
+                    match key.to_string().as_str() {
+                        "exit_status" => {
+                            if obj.peek(LitStr) {
+                                let lit: LitStr = obj.parse()?;
+                                if lit.value() == "*" {
+                                    exit_status = Some(SoftFailExitStatusDef::Any);
+                                } else {
+                                    return Err(Error::new(
+                                        lit.span(),
+                                        "soft_fail exit_status string must be \"*\"",
+                                    ));
+                                }
+                            } else {
+                                let lit: syn::LitInt = obj.parse()?;
+                                let code: i64 = lit.base10_parse()?;
+                                exit_status = Some(SoftFailExitStatusDef::Integer(code));
+                            }
+                        }
+                        other => {
+                            return Err(Error::new(
+                                key.span(),
+                                format!(
+                                    "unknown soft_fail object field '{}'; expected 'exit_status'",
+                                    other
+                                ),
+                            ));
+                        }
+                    }
+                    if obj.peek(Token![,]) {
+                        obj.parse::<Token![,]>()?;
+                    }
+                }
+                let status = exit_status.ok_or_else(|| {
+                    Error::new(obj.span(), "soft_fail object requires 'exit_status'")
+                })?;
+                entries.push(status);
+                if list.peek(Token![,]) {
+                    list.parse::<Token![,]>()?;
+                }
+            }
+            Ok(SoftFailDef::List(entries))
+        } else {
+            let val: syn::LitBool = input.parse()?;
+            Ok(SoftFailDef::Bool(val.value()))
+        }
+    }
+
+    fn to_tokens(&self) -> TokenStream2 {
+        match self {
+            SoftFailDef::None | SoftFailDef::Bool(false) => quote! {},
+            SoftFailDef::Bool(true) => {
+                quote! { .soft_fail(Some(::rust_buildkite::SoftFail::Boolean(true))) }
+            }
+            SoftFailDef::Runtime(expr) => quote! {
+                .soft_fail(
+                    ::rust_buildkite::macro_support::IntoSoftFail::into_soft_fail(#expr)
+                )
+            },
+            SoftFailDef::List(entries) => {
+                let items: Vec<TokenStream2> = entries
+                    .iter()
+                    .map(|e| match e {
+                        SoftFailExitStatusDef::Integer(n) => quote! {
+                            ::rust_buildkite::SoftFailObject {
+                                exit_status: Some(::rust_buildkite::SoftFailObjectExitStatus::Integer(#n)),
+                            }
+                        },
+                        SoftFailExitStatusDef::Any => quote! {
+                            ::rust_buildkite::SoftFailObject {
+                                exit_status: Some(::std::convert::TryFrom::try_from("*").expect("valid wildcard exit_status")),
+                            }
+                        },
+                    })
+                    .collect();
+                quote! {
+                    .soft_fail(Some(::rust_buildkite::SoftFail::SoftFailList(
+                        ::rust_buildkite::SoftFailList(vec![#(#items),*])
+                    )))
+                }
+            }
+        }
+    }
+}
+
 struct CommandStepDef {
     commands: Vec<CommandValue>,
+    runtime_commands: Option<syn::Expr>,
     label: Option<syn::Expr>,
     key: Option<KeyValue>,
-    depends_on: Vec<(String, proc_macro2::Span)>,
+    depends_on: Vec<DependsOnEntry>,
+    explicit_empty_depends_on: bool,
     env: Vec<(String, DynamicValue)>,
-    timeout_in_minutes: Option<syn::LitInt>,
-    soft_fail: bool,
+    timeout_in_minutes: Option<TimeoutValue>,
+    soft_fail: SoftFailDef,
     parallelism: Option<syn::LitInt>,
-    artifact_paths: Vec<LitStr>,
-    agents: Vec<(String, LitStr)>,
+    artifact_paths: Vec<ArtifactPathEntry>,
+    agents: Vec<(String, DynamicValue)>,
     branches: Vec<LitStr>,
-    if_condition: Option<LitStr>,
+    if_condition: Option<DynamicValue>,
     cache: Option<CacheConfig>,
     retry: Option<RetryConfig>,
     plugins: Vec<PluginConfigValue>,
+    extra_plugins: Vec<PluginConfigValue>,
     /// Skip `default_plugins` for this step only. A host-only step — an image build that
     /// needs the agent's own Docker daemon, say — cannot run inside the default `docker`
     /// plugin, and nothing else in the macro can express that.
@@ -4860,8 +6675,8 @@ struct CommandStepDef {
     if_changed: Option<IfChangedValue>,
     notify: Vec<NestedValue>,
     matrix: Option<NestedValue>,
-    concurrency: Option<syn::LitInt>,
-    concurrency_group: Option<LitStr>,
+    concurrency: Option<ConcurrencyValue>,
+    concurrency_group: Option<DynamicValue>,
     skip: Option<SkipValue>,
     priority: Option<syn::LitInt>,
     allow_dependency_failure: bool,
@@ -5006,40 +6821,49 @@ enum SkipValue {
 enum FieldDef {
     Text(TextFieldDef),
     Select(SelectFieldDef),
+    Spread(Box<syn::Expr>),
 }
 
 /// Text field for block/input steps
 #[derive(Clone, Default)]
 struct TextFieldDef {
-    key: String,
-    text: Option<String>,
-    hint: Option<String>,
+    key: Option<DynamicValue>,
+    text: Option<DynamicValue>,
+    hint: Option<DynamicValue>,
     required: Option<bool>,
-    default: Option<String>,
-    format: Option<String>,
+    default: Option<DynamicValue>,
+    format: Option<DynamicValue>,
 }
 
 /// Select field for block/input steps
 #[derive(Clone, Default)]
 struct SelectFieldDef {
-    key: String,
-    select: Option<String>,
-    hint: Option<String>,
+    key: Option<DynamicValue>,
+    select: Option<DynamicValue>,
+    hint: Option<DynamicValue>,
     required: Option<bool>,
-    default: Option<String>,
+    default: Option<DynamicValue>,
     multiple: Option<bool>,
-    options: Vec<SelectFieldOptionDef>,
+    options: Vec<SelectOptionEntry>,
 }
 
-/// Option for select field
+/// Option entry for select field: literal `{ label, value }` or `..spread`
 #[derive(Clone)]
-struct SelectFieldOptionDef {
-    label: String,
-    value: String,
+enum SelectOptionEntry {
+    Literal {
+        label: DynamicValue,
+        value: DynamicValue,
+    },
+    Spread(Box<syn::Expr>),
 }
 
 impl FieldDef {
     fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(Token![..]) {
+            input.parse::<Token![..]>()?;
+            let expr: syn::Expr = input.parse()?;
+            return Ok(FieldDef::Spread(Box::new(expr)));
+        }
         let field_type: Ident = input.parse()?;
         let content;
         braced!(content in input);
@@ -5052,28 +6876,23 @@ impl FieldDef {
                     content.parse::<Token![:]>()?;
                     match key.to_string().as_str() {
                         "key" => {
-                            let k: LitStr = content.parse()?;
-                            field.key = k.value();
+                            field.key = Some(DynamicValue::parse(&content)?);
                         }
                         "text" | "label" => {
-                            let t: LitStr = content.parse()?;
-                            field.text = Some(t.value());
+                            field.text = Some(DynamicValue::parse(&content)?);
                         }
                         "hint" => {
-                            let h: LitStr = content.parse()?;
-                            field.hint = Some(h.value());
+                            field.hint = Some(DynamicValue::parse(&content)?);
                         }
                         "required" => {
                             let r: syn::LitBool = content.parse()?;
                             field.required = Some(r.value());
                         }
                         "default" => {
-                            let d: LitStr = content.parse()?;
-                            field.default = Some(d.value());
+                            field.default = Some(DynamicValue::parse(&content)?);
                         }
                         "format" => {
-                            let f: LitStr = content.parse()?;
-                            field.format = Some(f.value());
+                            field.format = Some(DynamicValue::parse(&content)?);
                         }
                         other => {
                             return Err(Error::new(
@@ -5095,24 +6914,20 @@ impl FieldDef {
                     content.parse::<Token![:]>()?;
                     match key.to_string().as_str() {
                         "key" => {
-                            let k: LitStr = content.parse()?;
-                            field.key = k.value();
+                            field.key = Some(DynamicValue::parse(&content)?);
                         }
                         "select" | "label" => {
-                            let s: LitStr = content.parse()?;
-                            field.select = Some(s.value());
+                            field.select = Some(DynamicValue::parse(&content)?);
                         }
                         "hint" => {
-                            let h: LitStr = content.parse()?;
-                            field.hint = Some(h.value());
+                            field.hint = Some(DynamicValue::parse(&content)?);
                         }
                         "required" => {
                             let r: syn::LitBool = content.parse()?;
                             field.required = Some(r.value());
                         }
                         "default" => {
-                            let d: LitStr = content.parse()?;
-                            field.default = Some(d.value());
+                            field.default = Some(DynamicValue::parse(&content)?);
                         }
                         "multiple" => {
                             let m: syn::LitBool = content.parse()?;
@@ -5122,29 +6937,37 @@ impl FieldDef {
                             let options_content;
                             bracketed!(options_content in content);
                             while !options_content.is_empty() {
-                                let opt_content;
-                                braced!(opt_content in options_content);
-                                let mut label = String::new();
-                                let mut value = String::new();
-                                while !opt_content.is_empty() {
-                                    let opt_key: Ident = opt_content.parse()?;
-                                    opt_content.parse::<Token![:]>()?;
-                                    match opt_key.to_string().as_str() {
-                                        "label" => {
-                                            let l: LitStr = opt_content.parse()?;
-                                            label = l.value();
+                                if options_content.peek(Token![..]) {
+                                    options_content.parse::<Token![..]>()?;
+                                    let expr: syn::Expr = options_content.parse()?;
+                                    field
+                                        .options
+                                        .push(SelectOptionEntry::Spread(Box::new(expr)));
+                                } else {
+                                    let opt_content;
+                                    braced!(opt_content in options_content);
+                                    let mut label = DynamicValue::Literal(String::new());
+                                    let mut value = DynamicValue::Literal(String::new());
+                                    while !opt_content.is_empty() {
+                                        let opt_key: Ident = opt_content.parse()?;
+                                        opt_content.parse::<Token![:]>()?;
+                                        match opt_key.to_string().as_str() {
+                                            "label" => {
+                                                label = DynamicValue::parse(&opt_content)?;
+                                            }
+                                            "value" => {
+                                                value = DynamicValue::parse(&opt_content)?;
+                                            }
+                                            _ => {}
                                         }
-                                        "value" => {
-                                            let v: LitStr = opt_content.parse()?;
-                                            value = v.value();
+                                        if opt_content.peek(Token![,]) {
+                                            opt_content.parse::<Token![,]>()?;
                                         }
-                                        _ => {}
                                     }
-                                    if opt_content.peek(Token![,]) {
-                                        opt_content.parse::<Token![,]>()?;
-                                    }
+                                    field
+                                        .options
+                                        .push(SelectOptionEntry::Literal { label, value });
                                 }
-                                field.options.push(SelectFieldOptionDef { label, value });
                                 if options_content.peek(Token![,]) {
                                     options_content.parse::<Token![,]>()?;
                                 }
@@ -5173,14 +6996,20 @@ impl FieldDef {
     fn to_tokens_inner(&self) -> TokenStream2 {
         match self {
             FieldDef::Text(f) => {
-                let key = &f.key;
+                let key = f
+                    .key
+                    .as_ref()
+                    .map(DynamicValue::to_tokens)
+                    .unwrap_or_else(|| quote! { "" });
                 let text_tokens = if let Some(t) = &f.text {
-                    quote! { .text(Some(#t.to_string())) }
+                    let t_tokens = t.to_tokens();
+                    quote! { .text(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#t_tokens)) }
                 } else {
                     quote! {}
                 };
                 let hint_tokens = if let Some(h) = &f.hint {
-                    quote! { .hint(Some(#h.to_string())) }
+                    let h_tokens = h.to_tokens();
+                    quote! { .hint(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#h_tokens)) }
                 } else {
                     quote! {}
                 };
@@ -5190,19 +7019,21 @@ impl FieldDef {
                     quote! {}
                 };
                 let default_tokens = if let Some(d) = &f.default {
-                    quote! { .default(Some(#d.to_string())) }
+                    let d_tokens = d.to_tokens();
+                    quote! { .default(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#d_tokens)) }
                 } else {
                     quote! {}
                 };
                 let format_tokens = if let Some(fmt) = &f.format {
-                    quote! { .format(Some(#fmt.to_string())) }
+                    let fmt_tokens = fmt.to_tokens();
+                    quote! { .format(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#fmt_tokens)) }
                 } else {
                     quote! {}
                 };
                 quote! {
                     ::rust_buildkite::FieldsItem::TextField(
                         ::rust_buildkite::TextField::builder()
-                            .key(#key.parse::<::rust_buildkite::TextFieldKey>().expect("invalid key"))
+                            .key((#key).parse::<::rust_buildkite::TextFieldKey>().expect("invalid key"))
                             #text_tokens
                             #hint_tokens
                             #required_tokens
@@ -5214,14 +7045,20 @@ impl FieldDef {
                 }
             }
             FieldDef::Select(f) => {
-                let key = &f.key;
+                let key = f
+                    .key
+                    .as_ref()
+                    .map(DynamicValue::to_tokens)
+                    .unwrap_or_else(|| quote! { "" });
                 let select_tokens = if let Some(s) = &f.select {
-                    quote! { .select(Some(#s.to_string())) }
+                    let s_tokens = s.to_tokens();
+                    quote! { .select(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#s_tokens)) }
                 } else {
                     quote! {}
                 };
                 let hint_tokens = if let Some(h) = &f.hint {
-                    quote! { .hint(Some(#h.to_string())) }
+                    let h_tokens = h.to_tokens();
+                    quote! { .hint(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#h_tokens)) }
                 } else {
                     quote! {}
                 };
@@ -5231,7 +7068,8 @@ impl FieldDef {
                     quote! {}
                 };
                 let default_tokens = if let Some(d) = &f.default {
-                    quote! { .default(::rust_buildkite::SelectFieldDefault::String(#d.to_string())) }
+                    let d_tokens = d.to_tokens();
+                    quote! { .default(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#d_tokens).map(::rust_buildkite::SelectFieldDefault::String)) }
                 } else {
                     quote! {}
                 };
@@ -5240,36 +7078,87 @@ impl FieldDef {
                 } else {
                     quote! {}
                 };
-                let options: Vec<TokenStream2> = f
+                let option_pushes: Vec<TokenStream2> = f
                     .options
                     .iter()
-                    .map(|opt| {
-                        let label = &opt.label;
-                        let value = &opt.value;
-                        quote! {
-                            ::rust_buildkite::SelectFieldOption::builder()
-                                .label(#label.to_string())
-                                .value(#value.to_string())
-                                .try_into()
-                                .expect("select option construction failed")
+                    .map(|opt| match opt {
+                        SelectOptionEntry::Literal { label, value } => {
+                            let l_tokens = label.to_tokens();
+                            let v_tokens = value.to_tokens();
+                            quote! {
+                                __opts.push(
+                                    ::rust_buildkite::SelectFieldOption::builder()
+                                        .label((#l_tokens).to_string())
+                                        .value((#v_tokens).to_string())
+                                        .try_into()
+                                        .expect("select option construction failed")
+                                );
+                            }
                         }
+                        SelectOptionEntry::Spread(expr) => quote! {
+                            __opts.extend(
+                                (#expr).into_iter().map(
+                                    ::rust_buildkite::macro_support::IntoSelectFieldOption::into_select_field_option
+                                )
+                            );
+                        },
                     })
                     .collect();
                 quote! {
                     ::rust_buildkite::FieldsItem::SelectField(
                         ::rust_buildkite::SelectField::builder()
-                            .key(#key.parse::<::rust_buildkite::SelectFieldKey>().expect("invalid key"))
+                            .key((#key).parse::<::rust_buildkite::SelectFieldKey>().expect("invalid key"))
                             #select_tokens
                             #hint_tokens
                             #required_tokens
                             #default_tokens
                             #multiple_tokens
-                            .options(vec![#(#options),*])
+                            .options({
+                                let mut __opts: ::std::vec::Vec<::rust_buildkite::SelectFieldOption> =
+                                    ::std::vec::Vec::new();
+                                #(#option_pushes)*
+                                __opts
+                            })
                             .try_into()
                             .expect("select field construction failed")
                     )
                 }
             }
+            FieldDef::Spread(_) => {
+                unreachable!("FieldDef::Spread is handled by FieldDef::list_tokens")
+            }
+        }
+    }
+
+    fn list_tokens(fields: &[FieldDef]) -> TokenStream2 {
+        if fields.is_empty() {
+            return quote! {};
+        }
+        let pushes: Vec<TokenStream2> = fields
+            .iter()
+            .map(|f| match f {
+                FieldDef::Spread(expr) => quote! {
+                    __fields.extend(#expr);
+                },
+                other => {
+                    let item = other.to_tokens_inner();
+                    quote! {
+                        __fields.push(#item);
+                    }
+                }
+            })
+            .collect();
+        quote! {
+            .fields({
+                let mut __fields: ::std::vec::Vec<::rust_buildkite::FieldsItem> =
+                    ::std::vec::Vec::new();
+                #(#pushes)*
+                if __fields.is_empty() {
+                    None
+                } else {
+                    Some(::rust_buildkite::Fields(__fields))
+                }
+            })
         }
     }
 }
@@ -5278,12 +7167,14 @@ impl CommandStepDef {
     fn new_with_cmd(cmd_expr: CmdExpr) -> Self {
         Self {
             commands: vec![CommandValue::from_cmd(cmd_expr)],
+            runtime_commands: None,
             label: None,
             key: None,
             depends_on: Vec::new(),
+            explicit_empty_depends_on: false,
             env: Vec::new(),
             timeout_in_minutes: None,
-            soft_fail: false,
+            soft_fail: SoftFailDef::None,
             parallelism: None,
             artifact_paths: Vec::new(),
             agents: Vec::new(),
@@ -5292,6 +7183,7 @@ impl CommandStepDef {
             cache: None,
             retry: None,
             plugins: Vec::new(),
+            extra_plugins: Vec::new(),
             no_default_plugins: false,
             preset: None,
             if_changed: None,
@@ -5309,12 +7201,14 @@ impl CommandStepDef {
     fn new_with_bazel(bazel_expr: BazelExpr) -> Self {
         Self {
             commands: vec![CommandValue::from_bazel(bazel_expr)],
+            runtime_commands: None,
             label: None,
             key: None,
             depends_on: Vec::new(),
+            explicit_empty_depends_on: false,
             env: Vec::new(),
             timeout_in_minutes: None,
-            soft_fail: false,
+            soft_fail: SoftFailDef::None,
             parallelism: None,
             artifact_paths: Vec::new(),
             agents: Vec::new(),
@@ -5323,6 +7217,7 @@ impl CommandStepDef {
             cache: None,
             retry: None,
             plugins: Vec::new(),
+            extra_plugins: Vec::new(),
             no_default_plugins: false,
             preset: None,
             if_changed: None,
@@ -5339,12 +7234,14 @@ impl CommandStepDef {
     fn new_empty() -> Self {
         Self {
             commands: Vec::new(),
+            runtime_commands: None,
             label: None,
             key: None,
             depends_on: Vec::new(),
+            explicit_empty_depends_on: false,
             env: Vec::new(),
             timeout_in_minutes: None,
-            soft_fail: false,
+            soft_fail: SoftFailDef::None,
             parallelism: None,
             artifact_paths: Vec::new(),
             agents: Vec::new(),
@@ -5353,6 +7250,7 @@ impl CommandStepDef {
             cache: None,
             retry: None,
             plugins: Vec::new(),
+            extra_plugins: Vec::new(),
             no_default_plugins: false,
             preset: None,
             if_changed: None,
@@ -5369,32 +7267,69 @@ impl CommandStepDef {
     fn get_command_names(&self) -> Vec<(String, proc_macro2::Span)> {
         self.commands
             .iter()
-            .map(|cv| (cv.get_command_name(), cv.span()))
+            .filter_map(|cv| {
+                let name = cv.get_command_name();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some((name, cv.span()))
+                }
+            })
             .collect()
     }
 
-    fn artifact_paths_tokens(&self) -> TokenStream2 {
-        if self.artifact_paths.is_empty() {
-            return quote! {};
-        }
-        let paths = &self.artifact_paths;
-        quote! {
-            .artifact_paths(Some(::rust_buildkite::CommandStepArtifactPaths::Array(vec![
-                #(#paths.to_string()),*
-            ])))
-        }
-    }
-
-    fn to_tokens_inner(&self) -> TokenStream2 {
-        self.to_tokens_inner_with_bazel_config(BazelCodegenConfig::DEFAULT)
-    }
-
-    fn to_tokens_inner_with_bazel_config(
+    fn command_tokens_with_bazel_config(
         &self,
         #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
+        if let Some(expr) = &self.runtime_commands {
+            return quote! {
+                .commands(Some(::rust_buildkite::CommandStepCommand::Array(
+                    (#expr)
+                        .into_iter()
+                        .map(|__c| __c.to_string())
+                        .collect()
+                )))
+            };
+        }
         assert!(!self.commands.is_empty(), "commands must not be empty");
+
+        let has_spread = self
+            .commands
+            .iter()
+            .any(|c| matches!(&c.0, CommandSource::Spread(..)));
+        if has_spread {
+            let pushes: Vec<TokenStream2> = self
+                .commands
+                .iter()
+                .enumerate()
+                .map(|(_idx, cmd_value)| {
+                    if let CommandSource::Spread(expr, _) = &cmd_value.0 {
+                        return quote! {
+                            __cmds.extend((#expr).into_iter().map(|__c| __c.to_string()));
+                        };
+                    }
+                    #[cfg(feature = "bazel")]
+                    if matches!(
+                        &cmd_value.0,
+                        CommandSource::Bazel(_) | CommandSource::DynamicBazel { .. }
+                    ) {
+                        let tok = cmd_value.to_bazel_tokens_with_validation(_idx, bazel_config);
+                        return quote! { __cmds.push(#tok); };
+                    }
+                    let tok = cmd_value.to_shell_tokens_with_validation();
+                    quote! { __cmds.push(#tok); }
+                })
+                .collect();
+            return quote! {
+                .commands(Some(::rust_buildkite::CommandStepCommand::Array({
+                    let mut __cmds: ::std::vec::Vec<::std::string::String> = ::std::vec::Vec::new();
+                    #(#pushes)*
+                    __cmds
+                })))
+            };
+        }
 
         let cmd_token_list: Vec<TokenStream2> = self
             .commands
@@ -5412,7 +7347,7 @@ impl CommandStepDef {
             })
             .collect();
 
-        let command_tokens = if cmd_token_list.len() == 1 {
+        if cmd_token_list.len() == 1 {
             let cmd = &cmd_token_list[0];
             quote! { .command(Some(::rust_buildkite::CommandStepCommand::String(#cmd))) }
         } else {
@@ -5421,293 +7356,112 @@ impl CommandStepDef {
                     #(#cmd_token_list),*
                 ])))
             }
-        };
-
-        let label_tokens = if let Some(label) = &self.label {
-            quote! { .label(Some(::rust_buildkite::Label(#label.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let key_tokens = if let Some(key) = &self.key {
-            let key_value = key.to_tokens();
-            quote! { .key(Some(#key_value.try_into().expect("invalid key"))) }
-        } else {
-            quote! {}
-        };
-
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
-
-        let timeout_tokens = if let Some(timeout) = &self.timeout_in_minutes {
-            quote! { .timeout_in_minutes(Some(::std::num::NonZeroU64::new(#timeout).expect("timeout must be > 0"))) }
-        } else {
-            quote! {}
-        };
-
-        let soft_fail_tokens = if self.soft_fail {
-            quote! { .soft_fail(Some(::rust_buildkite::SoftFail::Boolean(true))) }
-        } else {
-            quote! {}
-        };
-
-        let parallelism_tokens = if let Some(p) = &self.parallelism {
-            quote! { .parallelism(Some(#p)) }
-        } else {
-            quote! {}
-        };
-
-        let artifact_tokens = self.artifact_paths_tokens();
-
-        let env_tokens = if !self.env.is_empty() {
-            let env_inserts: Vec<TokenStream2> = self
-                .env
-                .iter()
-                .map(|(k, v)| {
-                    let v_tokens = v.to_tokens();
-                    quote! {
-                        __step_env.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String((#v_tokens).to_string()));
-                    }
-                })
-                .collect();
-
-            quote! {
-                .env({
-                    let mut __step_env = ::rust_buildkite::serde_json::Map::new();
-                    #(#env_inserts)*
-                    Some(::rust_buildkite::Env(__step_env))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let agents_tokens = if !self.agents.is_empty() {
-            let agent_inserts: Vec<TokenStream2> = self
-                .agents
-                .iter()
-                .map(|(k, v)| {
-                    quote! {
-                        __step_agents.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(#v.to_string()));
-                    }
-                })
-                .collect();
-
-            quote! {
-                .agents({
-                    let mut __step_agents = ::rust_buildkite::serde_json::Map::new();
-                    #(#agent_inserts)*
-                    Some(::rust_buildkite::Agents::Object(::rust_buildkite::AgentsObject(__step_agents)))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let branches_tokens = if !self.branches.is_empty() {
-            let branches = &self.branches;
-            quote! {
-                .branches(Some(::rust_buildkite::Branches::Array(vec![
-                    #(#branches.to_string()),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
-
-        let if_tokens = if let Some(condition) = &self.if_condition {
-            quote! { .if_(Some(::rust_buildkite::If(#condition.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let if_changed_tokens = if_changed_tokens(&self.if_changed);
-        let cache_tokens = if let Some(cache) = &self.cache {
-            let cache_val = cache.to_tokens();
-            quote! { .cache(Some(#cache_val)) }
-        } else {
-            quote! {}
-        };
-
-        let retry_tokens = if let Some(retry) = &self.retry {
-            let automatic_tokens = if let Some(auto) = &retry.automatic {
-                let auto_json = auto.to_json_tokens();
-                quote! {
-                    __retry_obj.insert("automatic".to_string(), #auto_json);
-                }
-            } else {
-                quote! {}
-            };
-            let manual_tokens = if let Some(manual) = &retry.manual {
-                let manual_json = manual.to_json_tokens();
-                quote! {
-                    __retry_obj.insert("manual".to_string(), #manual_json);
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                .retry({
-                    let mut __retry_obj = ::rust_buildkite::serde_json::Map::new();
-                    #automatic_tokens
-                    #manual_tokens
-                    let __retry_value = ::rust_buildkite::serde_json::Value::Object(__retry_obj);
-                    Some(::rust_buildkite::serde_json::from_value(__retry_value).expect("invalid retry config"))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let plugins_tokens = if !self.plugins.is_empty() {
-            let plugin_values: Vec<TokenStream2> = self
-                .plugins
-                .iter()
-                .map(|p| p.to_json_tokens(&[], bazel_config))
-                .collect();
-            quote! {
-                .plugins({
-                    let __plugins_array = vec![#(#plugin_values),*];
-                    Some(::rust_buildkite::Plugins::List(
-                        ::rust_buildkite::PluginsList(__plugins_array.into_iter().map(|v| {
-                            ::rust_buildkite::serde_json::from_value(v).expect("invalid plugin")
-                        }).collect())
-                    ))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let notify_tokens = if !self.notify.is_empty() {
-            let notify_values: Vec<TokenStream2> =
-                self.notify.iter().map(|n| n.to_json_tokens()).collect();
-            quote! {
-                .notify({
-                    let __notify_array = vec![#(#notify_values),*];
-                    Some(::rust_buildkite::CommandStepNotify(__notify_array.into_iter().map(|v| {
-                        ::rust_buildkite::serde_json::from_value(v).expect("invalid notify")
-                    }).collect()))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let matrix_tokens = if let Some(matrix) = &self.matrix {
-            let matrix_json = matrix.to_json_tokens();
-            quote! {
-                .matrix({
-                    let __matrix_value = #matrix_json;
-                    Some(::rust_buildkite::serde_json::from_value(__matrix_value).expect("invalid matrix"))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let concurrency_tokens = if let Some(c) = &self.concurrency {
-            quote! { .concurrency(Some(#c)) }
-        } else {
-            quote! {}
-        };
-
-        let concurrency_group_tokens = if let Some(group) = &self.concurrency_group {
-            quote! { .concurrency_group(Some(#group.to_string())) }
-        } else {
-            quote! {}
-        };
-
-        let skip_tokens = match &self.skip {
-            Some(SkipValue::Bool(true)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(true))) }
-            }
-            Some(SkipValue::Bool(false)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(false))) }
-            }
-            Some(SkipValue::Reason(reason)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::String(#reason.parse().expect("invalid skip reason")))) }
-            }
-            None => quote! {},
-        };
-
-        let priority_tokens = if let Some(p) = &self.priority {
-            quote! { .priority(Some(::rust_buildkite::Priority(#p))) }
-        } else {
-            quote! {}
-        };
-
-        let allow_dependency_failure_tokens = if self.allow_dependency_failure {
-            quote! { .allow_dependency_failure(Some(::rust_buildkite::AllowDependencyFailure(true))) }
-        } else {
-            quote! {}
-        };
-
-        quote! {
-            ::rust_buildkite::PipelineStepsItem::CommandStep(
-                ::rust_buildkite::CommandStep::builder()
-                    #command_tokens
-                    #label_tokens
-                    #key_tokens
-                    #depends_on_tokens
-                    #timeout_tokens
-                    #soft_fail_tokens
-                    #parallelism_tokens
-                    #artifact_tokens
-                    #env_tokens
-                    #agents_tokens
-                    #branches_tokens
-                    #if_tokens
-                    #cache_tokens
-                    #if_changed_tokens
-                    #retry_tokens
-                    #plugins_tokens
-                    #notify_tokens
-                    #matrix_tokens
-                    #concurrency_tokens
-                    #concurrency_group_tokens
-                    #skip_tokens
-                    #priority_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("command step construction failed")
-            )
         }
     }
 
-    /// Builds the final plugin list using default_plugins when self.plugins is empty.
-    /// Otherwise, self.plugins fully overrides the defaults.
-    fn build_all_plugin_tokens(
+    fn depends_on_tokens(&self) -> TokenStream2 {
+        DependsOnEntry::list_tokens(&self.depends_on, self.explicit_empty_depends_on)
+    }
+
+    fn timeout_tokens(&self) -> TokenStream2 {
+        self.timeout_in_minutes
+            .as_ref()
+            .map(TimeoutValue::to_tokens)
+            .unwrap_or_default()
+    }
+
+    fn concurrency_tokens(&self) -> TokenStream2 {
+        self.concurrency
+            .as_ref()
+            .map(ConcurrencyValue::to_tokens)
+            .unwrap_or_default()
+    }
+
+    fn plugins_tokens(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
         bazel_config: BazelCodegenConfig,
-    ) -> Vec<TokenStream2> {
-        if self.plugins.is_empty() {
-            default_plugins.iter().map(|d| d.to_json_tokens()).collect()
+    ) -> TokenStream2 {
+        let items: Vec<&PluginConfigValue> = if !self.plugins.is_empty() {
+            self.plugins.iter().collect()
         } else {
-            self.plugins
+            default_plugins
                 .iter()
-                .map(|p| p.to_json_tokens(default_plugins, bazel_config))
+                .chain(self.extra_plugins.iter())
                 .collect()
+        };
+        if items.is_empty() {
+            return quote! {};
         }
+        let pushes: Vec<TokenStream2> = items
+            .iter()
+            .map(|p| p.to_push_tokens(default_plugins, bazel_config))
+            .collect();
+        quote! {
+            .plugins({
+                let mut __plugins_array: ::std::vec::Vec<::rust_buildkite::serde_json::Value> =
+                    ::std::vec::Vec::new();
+                #(#pushes)*
+                if __plugins_array.is_empty() {
+                    ::std::option::Option::None
+                } else {
+                    ::std::option::Option::Some(::rust_buildkite::Plugins::List(
+                        ::rust_buildkite::PluginsList(
+                            __plugins_array
+                                .into_iter()
+                                .map(|v| {
+                                    ::rust_buildkite::serde_json::from_value(v)
+                                        .expect("invalid plugin")
+                                })
+                                .collect(),
+                        ),
+                    ))
+                }
+            })
+        }
+    }
+
+    fn if_tokens(&self) -> TokenStream2 {
+        if let Some(condition) = &self.if_condition {
+            let cond = condition.to_tokens();
+            quote! {
+                .if_(
+                    ::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#cond)
+                        .map(::rust_buildkite::If)
+                )
+            }
+        } else {
+            quote! {}
+        }
+    }
+
+    fn concurrency_group_tokens(&self) -> TokenStream2 {
+        if let Some(group) = &self.concurrency_group {
+            let g = group.to_tokens();
+            quote! {
+                .concurrency_group(
+                    ::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#g)
+                )
+            }
+        } else {
+            quote! {}
+        }
+    }
+
+    fn artifact_paths_tokens(&self) -> TokenStream2 {
+        ArtifactPathEntry::list_tokens(&self.artifact_paths)
+    }
+
+    fn to_tokens_inner(&self) -> TokenStream2 {
+        self.to_tokens_with_default_plugins_and_bazel_config(&[], BazelCodegenConfig::DEFAULT)
     }
 
     /// Embeds this step as a serde_json::Value for use in another plugins' config,
     /// reusing the normal step codegen and unwrapping its step wrapper.
     fn to_embedded_json_tokens(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
@@ -5727,45 +7481,11 @@ impl CommandStepDef {
 
     fn to_tokens_with_default_plugins_and_bazel_config(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
-        if default_plugins.is_empty() || self.no_default_plugins {
-            return self.to_tokens_inner_with_bazel_config(bazel_config);
-        }
-
-        let all_plugin_tokens: Vec<TokenStream2> =
-            self.build_all_plugin_tokens(default_plugins, bazel_config);
-
-        assert!(!self.commands.is_empty(), "commands must not be empty");
-
-        let cmd_token_list: Vec<TokenStream2> = self
-            .commands
-            .iter()
-            .enumerate()
-            .map(|(_idx, cmd_value)| {
-                #[cfg(feature = "bazel")]
-                if matches!(
-                    &cmd_value.0,
-                    CommandSource::Bazel(_) | CommandSource::DynamicBazel { .. }
-                ) {
-                    return cmd_value.to_bazel_tokens_with_validation(_idx, bazel_config);
-                }
-                cmd_value.to_shell_tokens_with_validation()
-            })
-            .collect();
-
-        let command_tokens = if cmd_token_list.len() == 1 {
-            let cmd = &cmd_token_list[0];
-            quote! { .command(Some(::rust_buildkite::CommandStepCommand::String(#cmd))) }
-        } else {
-            quote! {
-                .commands(Some(::rust_buildkite::CommandStepCommand::Array(vec![
-                    #(#cmd_token_list),*
-                ])))
-            }
-        };
+        let command_tokens = self.command_tokens_with_bazel_config(bazel_config);
 
         let label_tokens = if let Some(label) = &self.label {
             quote! { .label(Some(::rust_buildkite::Label(#label.to_string()))) }
@@ -5780,30 +7500,11 @@ impl CommandStepDef {
             quote! {}
         };
 
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
+        let depends_on_tokens = self.depends_on_tokens();
 
-        let timeout_tokens = if let Some(timeout) = &self.timeout_in_minutes {
-            quote! { .timeout_in_minutes(Some(::std::num::NonZeroU64::new(#timeout).expect("timeout must be > 0"))) }
-        } else {
-            quote! {}
-        };
+        let timeout_tokens = self.timeout_tokens();
 
-        let soft_fail_tokens = if self.soft_fail {
-            quote! { .soft_fail(Some(::rust_buildkite::SoftFail::Boolean(true))) }
-        } else {
-            quote! {}
-        };
+        let soft_fail_tokens = self.soft_fail.to_tokens();
 
         let parallelism_tokens = if let Some(p) = &self.parallelism {
             quote! { .parallelism(Some(#p)) }
@@ -5820,7 +7521,9 @@ impl CommandStepDef {
                 .map(|(k, v)| {
                     let v_tokens = v.to_tokens();
                     quote! {
-                        __step_env.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String((#v_tokens).to_string()));
+                        if let Some(__v) = ::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#v_tokens) {
+                            __step_env.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(__v));
+                        }
                     }
                 })
                 .collect();
@@ -5829,7 +7532,11 @@ impl CommandStepDef {
                 .env({
                     let mut __step_env = ::rust_buildkite::serde_json::Map::new();
                     #(#env_inserts)*
-                    Some(::rust_buildkite::Env(__step_env))
+                    if __step_env.is_empty() {
+                        ::std::option::Option::None
+                    } else {
+                        Some(::rust_buildkite::Env(__step_env))
+                    }
                 })
             }
         } else {
@@ -5841,8 +7548,11 @@ impl CommandStepDef {
                 .agents
                 .iter()
                 .map(|(k, v)| {
+                    let v_tokens = v.to_tokens();
                     quote! {
-                        __step_agents.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(#v.to_string()));
+                        if let Some(__v) = ::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#v_tokens) {
+                            __step_agents.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(__v));
+                        }
                     }
                 })
                 .collect();
@@ -5851,7 +7561,11 @@ impl CommandStepDef {
                 .agents({
                     let mut __step_agents = ::rust_buildkite::serde_json::Map::new();
                     #(#agent_inserts)*
-                    Some(::rust_buildkite::Agents::Object(::rust_buildkite::AgentsObject(__step_agents)))
+                    if __step_agents.is_empty() {
+                        ::std::option::Option::None
+                    } else {
+                        Some(::rust_buildkite::Agents::Object(::rust_buildkite::AgentsObject(__step_agents)))
+                    }
                 })
             }
         } else {
@@ -5869,11 +7583,7 @@ impl CommandStepDef {
             quote! {}
         };
 
-        let if_tokens = if let Some(condition) = &self.if_condition {
-            quote! { .if_(Some(::rust_buildkite::If(#condition.to_string()))) }
-        } else {
-            quote! {}
-        };
+        let if_tokens = self.if_tokens();
 
         let if_changed_tokens = if_changed_tokens(&self.if_changed);
         let cache_tokens = if let Some(cache) = &self.cache {
@@ -5913,19 +7623,12 @@ impl CommandStepDef {
             quote! {}
         };
 
-        let plugins_tokens = {
-            let plugin_values = &all_plugin_tokens;
-            quote! {
-                .plugins({
-                    let __plugins_array = vec![#(#plugin_values),*];
-                    Some(::rust_buildkite::Plugins::List(
-                        ::rust_buildkite::PluginsList(__plugins_array.into_iter().map(|v| {
-                            ::rust_buildkite::serde_json::from_value(v).expect("invalid plugin")
-                        }).collect())
-                    ))
-                })
-            }
+        let effective_default_plugins = if self.no_default_plugins {
+            &[]
+        } else {
+            default_plugins
         };
+        let plugins_tokens = self.plugins_tokens(effective_default_plugins, bazel_config);
 
         let notify_tokens = if !self.notify.is_empty() {
             let notify_values: Vec<TokenStream2> =
@@ -5954,17 +7657,9 @@ impl CommandStepDef {
             quote! {}
         };
 
-        let concurrency_tokens = if let Some(c) = &self.concurrency {
-            quote! { .concurrency(Some(#c)) }
-        } else {
-            quote! {}
-        };
+        let concurrency_tokens = self.concurrency_tokens();
 
-        let concurrency_group_tokens = if let Some(group) = &self.concurrency_group {
-            quote! { .concurrency_group(Some(#group.to_string())) }
-        } else {
-            quote! {}
-        };
+        let concurrency_group_tokens = self.concurrency_group_tokens();
 
         let skip_tokens = match &self.skip {
             Some(SkipValue::Bool(true)) => {
@@ -6024,612 +7719,55 @@ impl CommandStepDef {
     }
 
     fn to_group_step_tokens(&self) -> TokenStream2 {
-        self.to_group_step_tokens_with_bazel_config(BazelCodegenConfig::DEFAULT)
-    }
-
-    fn to_group_step_tokens_with_bazel_config(
-        &self,
-        #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
-        bazel_config: BazelCodegenConfig,
-    ) -> TokenStream2 {
-        assert!(!self.commands.is_empty(), "commands must not be empty");
-
-        let cmd_token_list: Vec<TokenStream2> = self
-            .commands
-            .iter()
-            .enumerate()
-            .map(|(_idx, cmd_value)| {
-                #[cfg(feature = "bazel")]
-                if matches!(
-                    &cmd_value.0,
-                    CommandSource::Bazel(_) | CommandSource::DynamicBazel { .. }
-                ) {
-                    return cmd_value.to_bazel_tokens_with_validation(_idx, bazel_config);
-                }
-                cmd_value.to_shell_tokens_with_validation()
-            })
-            .collect();
-
-        let command_tokens = if cmd_token_list.len() == 1 {
-            let cmd = &cmd_token_list[0];
-            quote! { .command(Some(::rust_buildkite::CommandStepCommand::String(#cmd))) }
-        } else {
-            quote! {
-                .commands(Some(::rust_buildkite::CommandStepCommand::Array(vec![
-                    #(#cmd_token_list),*
-                ])))
-            }
-        };
-
-        let label_tokens = if let Some(l) = &self.label {
-            quote! { .label(Some(::rust_buildkite::Label(#l.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let key_tokens = if let Some(key) = &self.key {
-            let key_value = key.to_tokens();
-            quote! { .key(Some(#key_value.try_into().expect("invalid key"))) }
-        } else {
-            quote! {}
-        };
-
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
-
-        let timeout_tokens = if let Some(t) = &self.timeout_in_minutes {
-            quote! { .timeout_in_minutes(Some(#t)) }
-        } else {
-            quote! {}
-        };
-
-        let soft_fail_tokens = if self.soft_fail {
-            quote! { .soft_fail(Some(::rust_buildkite::SoftFail::Boolean(true))) }
-        } else {
-            quote! {}
-        };
-
-        let parallelism_tokens = if let Some(p) = &self.parallelism {
-            quote! { .parallelism(Some(#p)) }
-        } else {
-            quote! {}
-        };
-
-        let artifact_tokens = self.artifact_paths_tokens();
-
-        let env_tokens = if !self.env.is_empty() {
-            let inserts: Vec<TokenStream2> = self.env.iter().map(|(k, v)| {
-                let v_tokens = v.to_tokens();
-                quote! { __env_map.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String((#v_tokens).to_string())); }
-            }).collect();
-            quote! {
-                .env({
-                    let mut __env_map = ::rust_buildkite::serde_json::Map::new();
-                    #(#inserts)*
-                    Some(::rust_buildkite::Env(__env_map))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let agents_tokens = if !self.agents.is_empty() {
-            let inserts: Vec<TokenStream2> = self.agents.iter().map(|(k, v)| {
-                quote! { __agents_map.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(#v.to_string())); }
-            }).collect();
-            quote! {
-                .agents({
-                    let mut __agents_map = ::rust_buildkite::serde_json::Map::new();
-                    #(#inserts)*
-                    Some(::rust_buildkite::Agents::Object(::rust_buildkite::AgentsObject(__agents_map)))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let branches_tokens = if !self.branches.is_empty() {
-            let branches: Vec<_> = self.branches.iter().collect();
-            quote! {
-                .branches(Some(::rust_buildkite::Branches::Array(vec![
-                    #(#branches.to_string()),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
-
-        let if_tokens = if let Some(condition) = &self.if_condition {
-            quote! { .if_(Some(::rust_buildkite::If(#condition.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let if_changed_tokens = if_changed_tokens(&self.if_changed);
-        let cache_tokens = if let Some(cache) = &self.cache {
-            let cache_val = cache.to_tokens();
-            quote! { .cache(Some(#cache_val)) }
-        } else {
-            quote! {}
-        };
-
-        let retry_tokens = if let Some(retry) = &self.retry {
-            let automatic_tokens = if let Some(auto) = &retry.automatic {
-                let auto_json = auto.to_json_tokens();
-                quote! {
-                    .automatic({
-                        let __auto_value = #auto_json;
-                        Some(::rust_buildkite::serde_json::from_value(__auto_value).expect("invalid automatic retry config"))
-                    })
-                }
-            } else {
-                quote! {}
-            };
-            let manual_tokens = if let Some(manual) = &retry.manual {
-                let manual_json = manual.to_json_tokens();
-                quote! {
-                    .manual({
-                        let __manual_value = #manual_json;
-                        Some(::rust_buildkite::serde_json::from_value(__manual_value).expect("invalid manual retry config"))
-                    })
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                .retry(Some(
-                    ::rust_buildkite::CommandStepRetry::builder()
-                        #automatic_tokens
-                        #manual_tokens
-                        .try_into()
-                        .expect("invalid retry config")
-                ))
-            }
-        } else {
-            quote! {}
-        };
-
-        let plugins_tokens = if !self.plugins.is_empty() {
-            let plugin_values: Vec<TokenStream2> = self
-                .plugins
-                .iter()
-                .map(|p| p.to_json_tokens(&[], bazel_config))
-                .collect();
-            quote! {
-                .plugins({
-                    let __plugins_array = vec![#(#plugin_values),*];
-                    Some(::rust_buildkite::Plugins::List(::rust_buildkite::PluginsList(__plugins_array.into_iter().map(|v| {
-                        ::rust_buildkite::serde_json::from_value(v).expect("invalid plugin")
-                    }).collect())))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let notify_tokens = if !self.notify.is_empty() {
-            let notify_values: Vec<TokenStream2> =
-                self.notify.iter().map(|n| n.to_json_tokens()).collect();
-            quote! {
-                .notify({
-                    let __notify_array = vec![#(#notify_values),*];
-                    Some(::rust_buildkite::CommandStepNotify(__notify_array.into_iter().map(|v| {
-                        ::rust_buildkite::serde_json::from_value(v).expect("invalid notify")
-                    }).collect()))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let matrix_tokens = if let Some(matrix) = &self.matrix {
-            let matrix_json = matrix.to_json_tokens();
-            quote! {
-                .matrix({
-                    let __matrix_value = #matrix_json;
-                    Some(::rust_buildkite::serde_json::from_value(__matrix_value).expect("invalid matrix"))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let concurrency_tokens = if let Some(c) = &self.concurrency {
-            quote! { .concurrency(Some(#c)) }
-        } else {
-            quote! {}
-        };
-
-        let concurrency_group_tokens = if let Some(group) = &self.concurrency_group {
-            quote! { .concurrency_group(Some(#group.to_string())) }
-        } else {
-            quote! {}
-        };
-
-        let skip_tokens = match &self.skip {
-            Some(SkipValue::Bool(true)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(true))) }
-            }
-            Some(SkipValue::Bool(false)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(false))) }
-            }
-            Some(SkipValue::Reason(reason)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::String(#reason.parse().expect("invalid skip reason")))) }
-            }
-            None => quote! {},
-        };
-
-        let priority_tokens = if let Some(p) = &self.priority {
-            quote! { .priority(Some(::rust_buildkite::Priority(#p))) }
-        } else {
-            quote! {}
-        };
-
-        let allow_dependency_failure_tokens = if self.allow_dependency_failure {
-            quote! { .allow_dependency_failure(Some(::rust_buildkite::AllowDependencyFailure(true))) }
-        } else {
-            quote! {}
-        };
-
-        quote! {
-            ::rust_buildkite::GroupStepsItem::CommandStep(
-                ::rust_buildkite::CommandStep::builder()
-                    #command_tokens
-                    #label_tokens
-                    #key_tokens
-                    #depends_on_tokens
-                    #timeout_tokens
-                    #soft_fail_tokens
-                    #parallelism_tokens
-                    #artifact_tokens
-                    #env_tokens
-                    #agents_tokens
-                    #branches_tokens
-                    #if_tokens
-                    #cache_tokens
-                    #if_changed_tokens
-                    #retry_tokens
-                    #plugins_tokens
-                    #notify_tokens
-                    #matrix_tokens
-                    #concurrency_tokens
-                    #concurrency_group_tokens
-                    #skip_tokens
-                    #priority_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("command step construction failed")
-            )
-        }
+        self.to_group_step_tokens_with_default_plugins_and_bazel_config(
+            &[],
+            BazelCodegenConfig::DEFAULT,
+        )
     }
 
     /// Generate tokens for GroupStepsItem::CommandStep with default plugins
     fn to_group_step_tokens_with_default_plugins_and_bazel_config(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         #[cfg_attr(not(feature = "bazel"), allow(unused_variables))]
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
-        if default_plugins.is_empty() {
-            return self.to_group_step_tokens_with_bazel_config(bazel_config);
-        }
-
-        let all_plugin_tokens: Vec<TokenStream2> =
-            self.build_all_plugin_tokens(default_plugins, bazel_config);
-
-        assert!(!self.commands.is_empty(), "commands must not be empty");
-
-        let cmd_token_list: Vec<TokenStream2> = self
-            .commands
-            .iter()
-            .enumerate()
-            .map(|(_idx, cmd_value)| {
-                #[cfg(feature = "bazel")]
-                if matches!(
-                    &cmd_value.0,
-                    CommandSource::Bazel(_) | CommandSource::DynamicBazel { .. }
-                ) {
-                    return cmd_value.to_bazel_tokens_with_validation(_idx, bazel_config);
-                }
-                cmd_value.to_shell_tokens_with_validation()
-            })
-            .collect();
-
-        let command_tokens = if cmd_token_list.len() == 1 {
-            let cmd = &cmd_token_list[0];
-            quote! { .command(Some(::rust_buildkite::CommandStepCommand::String(#cmd))) }
-        } else {
-            quote! {
-                .commands(Some(::rust_buildkite::CommandStepCommand::Array(vec![
-                    #(#cmd_token_list),*
-                ])))
-            }
-        };
-
-        let label_tokens = if let Some(l) = &self.label {
-            quote! { .label(Some(::rust_buildkite::Label(#l.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let key_tokens = if let Some(key) = &self.key {
-            let key_value = key.to_tokens();
-            quote! { .key(Some(#key_value.try_into().expect("invalid key"))) }
-        } else {
-            quote! {}
-        };
-
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
-
-        let timeout_tokens = if let Some(t) = &self.timeout_in_minutes {
-            quote! { .timeout_in_minutes(Some(#t)) }
-        } else {
-            quote! {}
-        };
-
-        let soft_fail_tokens = if self.soft_fail {
-            quote! { .soft_fail(Some(::rust_buildkite::SoftFail::Boolean(true))) }
-        } else {
-            quote! {}
-        };
-
-        let parallelism_tokens = if let Some(p) = &self.parallelism {
-            quote! { .parallelism(Some(#p)) }
-        } else {
-            quote! {}
-        };
-
-        let artifact_tokens = self.artifact_paths_tokens();
-
-        let env_tokens = if !self.env.is_empty() {
-            let inserts: Vec<TokenStream2> = self
-                .env
-                .iter()
-                .map(|(k, v)| {
-                    let v_tokens = v.to_tokens();
-                    quote! { __env_map.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String((#v_tokens).to_string())); }
-                })
-                .collect();
-            quote! {
-                .env({
-                    let mut __env_map = ::rust_buildkite::serde_json::Map::new();
-                    #(#inserts)*
-                    Some(::rust_buildkite::Env(__env_map))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let agents_tokens = if !self.agents.is_empty() {
-            let inserts: Vec<TokenStream2> = self
-                .agents
-                .iter()
-                .map(|(k, v)| {
-                    quote! { __agents_map.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(#v.to_string())); }
-                })
-                .collect();
-            quote! {
-                .agents({
-                    let mut __agents_map = ::rust_buildkite::serde_json::Map::new();
-                    #(#inserts)*
-                    Some(::rust_buildkite::Agents::Object(::rust_buildkite::AgentsObject(__agents_map)))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let branches_tokens = if !self.branches.is_empty() {
-            let branches: Vec<_> = self.branches.iter().collect();
-            quote! {
-                .branches(Some(::rust_buildkite::Branches::Array(vec![
-                    #(#branches.to_string()),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
-
-        let if_tokens = if let Some(condition) = &self.if_condition {
-            quote! { .if_(Some(::rust_buildkite::If(#condition.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let if_changed_tokens = if_changed_tokens(&self.if_changed);
-        let cache_tokens = if let Some(cache) = &self.cache {
-            let cache_val = cache.to_tokens();
-            quote! { .cache(Some(#cache_val)) }
-        } else {
-            quote! {}
-        };
-
-        let retry_tokens = if let Some(retry) = &self.retry {
-            let automatic_tokens = if let Some(auto) = &retry.automatic {
-                let auto_json = auto.to_json_tokens();
-                quote! {
-                    .automatic({
-                        let __auto_value = #auto_json;
-                        Some(::rust_buildkite::serde_json::from_value(__auto_value).expect("invalid automatic retry config"))
-                    })
-                }
-            } else {
-                quote! {}
-            };
-            let manual_tokens = if let Some(manual) = &retry.manual {
-                let manual_json = manual.to_json_tokens();
-                quote! {
-                    .manual({
-                        let __manual_value = #manual_json;
-                        Some(::rust_buildkite::serde_json::from_value(__manual_value).expect("invalid manual retry config"))
-                    })
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                .retry(Some(
-                    ::rust_buildkite::CommandStepRetry::builder()
-                        #automatic_tokens
-                        #manual_tokens
-                        .try_into()
-                        .expect("invalid retry config")
-                ))
-            }
-        } else {
-            quote! {}
-        };
-
-        let plugins_tokens = {
-            let plugin_values = &all_plugin_tokens;
-            quote! {
-                .plugins({
-                    let __plugins_array = vec![#(#plugin_values),*];
-                    Some(::rust_buildkite::Plugins::List(::rust_buildkite::PluginsList(__plugins_array.into_iter().map(|v| {
-                        ::rust_buildkite::serde_json::from_value(v).expect("invalid plugin")
-                    }).collect())))
-                })
-            }
-        };
-
-        let notify_tokens = if !self.notify.is_empty() {
-            let notify_values: Vec<TokenStream2> =
-                self.notify.iter().map(|n| n.to_json_tokens()).collect();
-            quote! {
-                .notify({
-                    let __notify_array = vec![#(#notify_values),*];
-                    Some(::rust_buildkite::CommandStepNotify(__notify_array.into_iter().map(|v| {
-                        ::rust_buildkite::serde_json::from_value(v).expect("invalid notify")
-                    }).collect()))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let matrix_tokens = if let Some(matrix) = &self.matrix {
-            let matrix_json = matrix.to_json_tokens();
-            quote! {
-                .matrix({
-                    let __matrix_value = #matrix_json;
-                    Some(::rust_buildkite::serde_json::from_value(__matrix_value).expect("invalid matrix"))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let concurrency_tokens = if let Some(c) = &self.concurrency {
-            quote! { .concurrency(Some(#c)) }
-        } else {
-            quote! {}
-        };
-
-        let concurrency_group_tokens = if let Some(group) = &self.concurrency_group {
-            quote! { .concurrency_group(Some(#group.to_string())) }
-        } else {
-            quote! {}
-        };
-
-        let skip_tokens = match &self.skip {
-            Some(SkipValue::Bool(true)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(true))) }
-            }
-            Some(SkipValue::Bool(false)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(false))) }
-            }
-            Some(SkipValue::Reason(reason)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::String(#reason.parse().expect("invalid skip reason")))) }
-            }
-            None => quote! {},
-        };
-
-        let priority_tokens = if let Some(p) = &self.priority {
-            quote! { .priority(Some(::rust_buildkite::Priority(#p))) }
-        } else {
-            quote! {}
-        };
-
-        let allow_dependency_failure_tokens = if self.allow_dependency_failure {
-            quote! { .allow_dependency_failure(Some(::rust_buildkite::AllowDependencyFailure(true))) }
-        } else {
-            quote! {}
-        };
-
+        let step_tokens =
+            self.to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config);
         quote! {
-            ::rust_buildkite::GroupStepsItem::CommandStep(
-                ::rust_buildkite::CommandStep::builder()
-                    #command_tokens
-                    #label_tokens
-                    #key_tokens
-                    #depends_on_tokens
-                    #timeout_tokens
-                    #soft_fail_tokens
-                    #parallelism_tokens
-                    #artifact_tokens
-                    #env_tokens
-                    #agents_tokens
-                    #branches_tokens
-                    #if_tokens
-                    #cache_tokens
-                    #if_changed_tokens
-                    #retry_tokens
-                    #plugins_tokens
-                    #notify_tokens
-                    #matrix_tokens
-                    #concurrency_tokens
-                    #concurrency_group_tokens
-                    #skip_tokens
-                    #priority_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("command step construction failed")
-            )
+            match #step_tokens {
+                ::rust_buildkite::PipelineStepsItem::CommandStep(__cs) => {
+                    ::rust_buildkite::GroupStepsItem::CommandStep(__cs)
+                }
+                _ => unreachable!(
+                    "CommandStepDef::to_tokens_with_default_plugins_and_bazel_config always returns PipelineStepsItem::CommandStep"
+                ),
+            }
         }
     }
 }
 
 struct BlockStepDef {
-    prompt: Option<LitStr>,
+    prompt: Option<DynamicValue>,
     key: Option<KeyValue>,
-    depends_on: Vec<(String, proc_macro2::Span)>,
+    depends_on: Vec<DependsOnEntry>,
+    explicit_empty_depends_on: bool,
     fields: Vec<FieldDef>,
     allowed_teams: Vec<String>,
     blocked_state: Option<String>,
     branches: Vec<LitStr>,
     if_condition: Option<LitStr>,
-    prompt_text: Option<LitStr>,
+    prompt_text: Option<DynamicValue>,
     allow_dependency_failure: bool,
 }
 
 impl BlockStepDef {
-    fn new(prompt: LitStr) -> Self {
+    fn new(prompt: DynamicValue) -> Self {
         Self {
             prompt: Some(prompt),
             key: None,
             depends_on: Vec::new(),
+            explicit_empty_depends_on: false,
             fields: Vec::new(),
             allowed_teams: Vec::new(),
             blocked_state: None,
@@ -6645,6 +7783,7 @@ impl BlockStepDef {
             prompt: None,
             key: None,
             depends_on: Vec::new(),
+            explicit_empty_depends_on: false,
             fields: Vec::new(),
             allowed_teams: Vec::new(),
             blocked_state: None,
@@ -6655,8 +7794,12 @@ impl BlockStepDef {
         }
     }
 
-    fn to_tokens_inner(&self) -> TokenStream2 {
-        let prompt = self.prompt.as_ref().expect("block prompt must be set");
+    fn build_step_tokens(&self) -> TokenStream2 {
+        let prompt = self
+            .prompt
+            .as_ref()
+            .expect("block prompt must be set")
+            .to_tokens();
 
         let key_tokens = if let Some(key) = &self.key {
             let key_value = key.to_tokens();
@@ -6665,30 +7808,10 @@ impl BlockStepDef {
             quote! {}
         };
 
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
+        let depends_on_tokens =
+            DependsOnEntry::list_tokens(&self.depends_on, self.explicit_empty_depends_on);
 
-        let fields_tokens = if !self.fields.is_empty() {
-            let field_items: Vec<TokenStream2> =
-                self.fields.iter().map(|f| f.to_tokens_inner()).collect();
-            quote! {
-                .fields(Some(::rust_buildkite::Fields(vec![
-                    #(#field_items),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
+        let fields_tokens = FieldDef::list_tokens(&self.fields);
 
         let allowed_teams_tokens = if !self.allowed_teams.is_empty() {
             let teams = &self.allowed_teams;
@@ -6732,7 +7855,8 @@ impl BlockStepDef {
         };
 
         let prompt_tokens = if let Some(p) = &self.prompt_text {
-            quote! { .prompt(Some(::rust_buildkite::Prompt(#p.to_string()))) }
+            let p_tokens = p.to_tokens();
+            quote! { .prompt(::rust_buildkite::macro_support::IntoOptionalString::into_optional_string(#p_tokens).map(::rust_buildkite::Prompt)) }
         } else {
             quote! {}
         };
@@ -6744,128 +7868,33 @@ impl BlockStepDef {
         };
 
         quote! {
-            ::rust_buildkite::PipelineStepsItem::BlockStep(
-                ::rust_buildkite::BlockStep::builder()
-                    .block(Some(#prompt.to_string()))
-                    #key_tokens
-                    #depends_on_tokens
-                    #fields_tokens
-                    #allowed_teams_tokens
-                    #blocked_state_tokens
-                    #branches_tokens
-                    #if_tokens
-                    #prompt_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("block step construction failed")
-            )
+            ::rust_buildkite::BlockStep::builder()
+                .block(Some((#prompt).to_string()))
+                #key_tokens
+                #depends_on_tokens
+                #fields_tokens
+                #allowed_teams_tokens
+                #blocked_state_tokens
+                #branches_tokens
+                #if_tokens
+                #prompt_tokens
+                #allow_dependency_failure_tokens
+                .try_into()
+                .expect("block step construction failed")
+        }
+    }
+
+    fn to_tokens_inner(&self) -> TokenStream2 {
+        let step = self.build_step_tokens();
+        quote! {
+            ::rust_buildkite::PipelineStepsItem::BlockStep(#step)
         }
     }
 
     fn to_group_step_tokens(&self) -> TokenStream2 {
-        let prompt = self.prompt.as_ref().expect("block prompt must be set");
-
-        let key_tokens = if let Some(key) = &self.key {
-            let key_value = key.to_tokens();
-            quote! { .key(Some(#key_value.try_into().expect("invalid key"))) }
-        } else {
-            quote! {}
-        };
-
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
-
-        let fields_tokens = if !self.fields.is_empty() {
-            let field_items: Vec<TokenStream2> =
-                self.fields.iter().map(|f| f.to_tokens_inner()).collect();
-            quote! {
-                .fields(Some(::rust_buildkite::Fields(vec![
-                    #(#field_items),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
-
-        let allowed_teams_tokens = if !self.allowed_teams.is_empty() {
-            let teams = &self.allowed_teams;
-            quote! {
-                .allowed_teams(Some(::rust_buildkite::AllowedTeams::Array(vec![
-                    #(#teams.to_string()),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
-
-        let blocked_state_tokens = if let Some(state) = &self.blocked_state {
-            quote! {
-                .blocked_state(match #state {
-                    "passed" => ::rust_buildkite::BlockStepBlockedState::Passed,
-                    "failed" => ::rust_buildkite::BlockStepBlockedState::Failed,
-                    "running" => ::rust_buildkite::BlockStepBlockedState::Running,
-                    _ => ::rust_buildkite::BlockStepBlockedState::Passed,
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let branches_tokens = if !self.branches.is_empty() {
-            let branches = &self.branches;
-            quote! {
-                .branches(Some(::rust_buildkite::Branches::Array(vec![
-                    #(#branches.to_string()),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
-
-        let if_tokens = if let Some(condition) = &self.if_condition {
-            quote! { .if_(Some(::rust_buildkite::If(#condition.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let prompt_tokens = if let Some(p) = &self.prompt_text {
-            quote! { .prompt(Some(::rust_buildkite::Prompt(#p.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let allow_dependency_failure_tokens = if self.allow_dependency_failure {
-            quote! { .allow_dependency_failure(Some(::rust_buildkite::AllowDependencyFailure(true))) }
-        } else {
-            quote! {}
-        };
-
+        let step = self.build_step_tokens();
         quote! {
-            ::rust_buildkite::GroupStepsItem::BlockStep(
-                ::rust_buildkite::BlockStep::builder()
-                    .block(Some(#prompt.to_string()))
-                    #key_tokens
-                    #depends_on_tokens
-                    #fields_tokens
-                    #allowed_teams_tokens
-                    #blocked_state_tokens
-                    #branches_tokens
-                    #if_tokens
-                    #prompt_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("block step construction failed")
-            )
+            ::rust_buildkite::GroupStepsItem::BlockStep(#step)
         }
     }
 }
@@ -6937,17 +7966,7 @@ impl InputStepDef {
             quote! {}
         };
 
-        let fields_tokens = if !self.fields.is_empty() {
-            let field_items: Vec<TokenStream2> =
-                self.fields.iter().map(|f| f.to_tokens_inner()).collect();
-            quote! {
-                .fields(Some(::rust_buildkite::Fields(vec![
-                    #(#field_items),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
+        let fields_tokens = FieldDef::list_tokens(&self.fields);
 
         let allowed_teams_tokens = if !self.allowed_teams.is_empty() {
             let teams = &self.allowed_teams;
@@ -7044,17 +8063,7 @@ impl InputStepDef {
             quote! {}
         };
 
-        let fields_tokens = if !self.fields.is_empty() {
-            let field_items: Vec<TokenStream2> =
-                self.fields.iter().map(|f| f.to_tokens_inner()).collect();
-            quote! {
-                .fields(Some(::rust_buildkite::Fields(vec![
-                    #(#field_items),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
+        let fields_tokens = FieldDef::list_tokens(&self.fields);
 
         let allowed_teams_tokens = if !self.allowed_teams.is_empty() {
             let teams = &self.allowed_teams;
@@ -7510,7 +8519,7 @@ impl TriggerStepDef {
 struct GroupStepDef {
     label: Option<syn::Expr>,
     key: Option<KeyValue>,
-    depends_on: Vec<(String, proc_macro2::Span)>,
+    depends_on: Vec<DependsOnEntry>,
     steps: Vec<StepDef>,
     if_condition: Option<LitStr>,
     skip: Option<SkipValue>,
@@ -7555,28 +8564,24 @@ impl GroupStepDef {
             quote! {}
         };
 
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
+        let depends_on_tokens = DependsOnEntry::list_tokens(&self.depends_on, false);
 
         let nested_steps: Vec<TokenStream2> = self
             .steps
             .iter()
-            .map(|s| s.to_group_step_tokens())
+            .map(|s| {
+                s.to_group_push_tokens_with_default_plugins_and_bazel_config(
+                    &[],
+                    BazelCodegenConfig::DEFAULT,
+                )
+            })
             .collect();
         let steps_tokens = quote! {
-            .steps(::rust_buildkite::GroupSteps(vec![
-                #(#nested_steps),*
-            ]))
+            .steps(::rust_buildkite::GroupSteps({
+                let mut __steps = ::std::vec::Vec::new();
+                #(#nested_steps)*
+                __steps
+            }))
         };
 
         let if_tokens = if let Some(condition) = &self.if_condition {
@@ -7639,7 +8644,7 @@ impl GroupStepDef {
     /// Generate tokens with default plugins applied to nested steps
     fn to_tokens_with_default_plugins_and_bazel_config(
         &self,
-        default_plugins: &[NestedValue],
+        default_plugins: &[PluginConfigValue],
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
         let label = self.label.as_ref().expect("group label must be set");
@@ -7651,33 +8656,24 @@ impl GroupStepDef {
             quote! {}
         };
 
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
+        let depends_on_tokens = DependsOnEntry::list_tokens(&self.depends_on, false);
 
         let nested_steps: Vec<TokenStream2> = self
             .steps
             .iter()
             .map(|s| {
-                s.to_group_step_tokens_with_default_plugins_and_bazel_config(
+                s.to_group_push_tokens_with_default_plugins_and_bazel_config(
                     default_plugins,
                     bazel_config,
                 )
             })
             .collect();
         let steps_tokens = quote! {
-            .steps(::rust_buildkite::GroupSteps(vec![
-                #(#nested_steps),*
-            ]))
+            .steps(::rust_buildkite::GroupSteps({
+                let mut __steps = ::std::vec::Vec::new();
+                #(#nested_steps)*
+                __steps
+            }))
         };
 
         let if_tokens = if let Some(condition) = &self.if_condition {
@@ -7738,6 +8734,153 @@ impl GroupStepDef {
     }
 }
 
+/// Command-scoped environment specification for `cmd!(..., env: ...)` and `bazel!(..., env: ...)`.
+#[derive(Clone)]
+enum CmdEnvSpec {
+    /// Named `CmdEnv` expression, e.g. `env: DEV_CI_S3`.
+    Expr(syn::Expr),
+    /// Inline `{ unset: [...], set: { KEY: "val", ... } }`.
+    Inline {
+        unset: Vec<LitStr>,
+        set: Vec<(String, DynamicValue)>,
+    },
+}
+
+impl CmdEnvSpec {
+    fn parse(input: ParseStream) -> Result<Self> {
+        if input.peek(syn::token::Brace) {
+            let content;
+            braced!(content in input);
+            let mut unset = Vec::new();
+            let mut set = Vec::new();
+            while !content.is_empty() {
+                let key: Ident = content.parse()?;
+                content.parse::<Token![:]>()?;
+                match key.to_string().as_str() {
+                    "unset" => {
+                        let list;
+                        bracketed!(list in content);
+                        while !list.is_empty() {
+                            let var: LitStr = list.parse()?;
+                            unset.push(var);
+                            if list.peek(Token![,]) {
+                                list.parse::<Token![,]>()?;
+                            }
+                        }
+                    }
+                    "set" => {
+                        let map;
+                        braced!(map in content);
+                        while !map.is_empty() {
+                            let var: Ident = map.parse()?;
+                            map.parse::<Token![:]>()?;
+                            let val = DynamicValue::parse(&map)?;
+                            set.push((var.to_string(), val));
+                            if map.peek(Token![,]) {
+                                map.parse::<Token![,]>()?;
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(Error::new(
+                            key.span(),
+                            format!(
+                                "unknown field `{other}` in `env: {{ ... }}`; expected `unset` or `set`"
+                            ),
+                        ));
+                    }
+                }
+                if content.peek(Token![,]) {
+                    content.parse::<Token![,]>()?;
+                }
+            }
+            Ok(Self::Inline { unset, set })
+        } else {
+            Ok(Self::Expr(input.parse()?))
+        }
+    }
+
+    fn defined_var_names(&self) -> Vec<&str> {
+        match self {
+            Self::Expr(_) => Vec::new(),
+            Self::Inline { set, .. } => set.iter().map(|(k, _)| k.as_str()).collect(),
+        }
+    }
+
+    fn wrap_tokens(&self, base_cmd: TokenStream2, is_bazel: bool) -> TokenStream2 {
+        let method = if is_bazel {
+            quote! { wrap_bazel_command }
+        } else {
+            quote! { wrap_command }
+        };
+        match self {
+            Self::Expr(expr) => quote! {
+                ::rust_buildkite::CmdEnv::#method(&(#expr), &(#base_cmd))
+            },
+            Self::Inline { unset, set } => {
+                let mut bindings = Vec::with_capacity(set.len());
+                let mut pairs = Vec::with_capacity(set.len());
+                for (i, (k, v)) in set.iter().enumerate() {
+                    let var = syn::Ident::new(
+                        &format!("__cmd_env_v_{i}"),
+                        proc_macro2::Span::call_site(),
+                    );
+                    let val_tokens = v.to_tokens();
+                    bindings.push(quote! { let #var: String = (#val_tokens).to_string(); });
+                    pairs.push(quote! { (#k, #var.as_str()) });
+                }
+                quote! {
+                    {
+                        #(#bindings)*
+                        let __cmd_env = ::rust_buildkite::CmdEnv {
+                            unset: &[#(#unset),*],
+                            set: &[#(#pairs),*],
+                        };
+                        __cmd_env.#method(&(#base_cmd))
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct CmdMacroInput {
+    command: LitStr,
+    env: Option<CmdEnvSpec>,
+}
+
+impl Parse for CmdMacroInput {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let command: LitStr = input.parse().map_err(|_| {
+            Error::new(
+                input.span(),
+                "cmd! requires a string literal, e.g., cmd!(\"npm install\")",
+            )
+        })?;
+        let mut env = None;
+        while input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+            if input.is_empty() {
+                break;
+            }
+            let key: Ident = input.parse()?;
+            input.parse::<Token![:]>()?;
+            match key.to_string().as_str() {
+                "env" => {
+                    env = Some(CmdEnvSpec::parse(input)?);
+                }
+                other => {
+                    return Err(Error::new(
+                        key.span(),
+                        format!("unknown option `{other}` in `cmd!`; expected `env`"),
+                    ));
+                }
+            }
+        }
+        Ok(Self { command, env })
+    }
+}
+
 /// Represents a parsed command from a string literal.
 /// Uses bashrs for proper shell parsing and validation.
 #[derive(Clone)]
@@ -7751,6 +8894,8 @@ struct CmdExpr {
     undefined_vars: Vec<String>,
     /// Span for error reporting
     span: proc_macro2::Span,
+    /// Optional command-scoped environment (`env: ...`).
+    env: Option<CmdEnvSpec>,
 }
 
 impl CmdExpr {
@@ -7772,7 +8917,76 @@ impl CmdExpr {
             command_name,
             undefined_vars,
             span,
+            env: None,
         })
+    }
+
+    fn with_env(mut self, env: Option<CmdEnvSpec>) -> Self {
+        if let Some(ref spec) = env {
+            let defined = spec.defined_var_names();
+            if !defined.is_empty() {
+                self.undefined_vars
+                    .retain(|v| !defined.contains(&v.as_str()));
+            }
+        }
+        self.env = env;
+        self
+    }
+
+    /// Unescape Buildkite deferred-interpolation sequences (`$$VAR`, `$${VAR}`, `$$(...)`)
+    /// into standard bash `$VAR` / `${VAR}` / `$(...)` before linting with bashrs.
+    /// The emitted command string is left untouched so Buildkite receives `$$`, and
+    /// variable names that appeared *only* in deferred `$$` form are returned so they
+    /// are not validated as generator-host environment variables.
+    fn unescape_buildkite_vars(command: &str) -> (String, HashSet<String>) {
+        let mut out = String::with_capacity(command.len());
+        let mut deferred_vars = HashSet::new();
+        let mut immediate_vars = HashSet::new();
+        let mut rest = command;
+        let read_var_name = |s: &str| -> Option<String> {
+            let s = s.strip_prefix('{').unwrap_or(s);
+            let name: String = s
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                None
+            } else {
+                Some(name)
+            }
+        };
+        while let Some(ch) = rest.chars().next() {
+            if ch == '$'
+                && let Some(after_two) = rest.strip_prefix("$$")
+                && let Some(next) = after_two.chars().next()
+                && (next.is_ascii_alphabetic() || matches!(next, '_' | '{' | '('))
+            {
+                if next != '('
+                    && let Some(name) = read_var_name(after_two)
+                {
+                    deferred_vars.insert(name);
+                }
+                out.push('$');
+                rest = after_two;
+            } else if ch == '$'
+                && let Some(after_one) = rest.strip_prefix('$')
+                && let Some(next) = after_one.chars().next()
+                && (next.is_ascii_alphabetic() || matches!(next, '_' | '{'))
+            {
+                if let Some(name) = read_var_name(after_one) {
+                    immediate_vars.insert(name);
+                }
+                out.push('$');
+                rest = after_one;
+            } else {
+                out.push(ch);
+                rest = rest.strip_prefix(ch).unwrap_or("");
+            }
+        }
+        for var in &immediate_vars {
+            deferred_vars.remove(var);
+        }
+        (out, deferred_vars)
     }
 
     /// Validate the command string using bashrs linter.
@@ -7781,7 +8995,8 @@ impl CmdExpr {
     fn validate_with_bashrs(command: &str) -> std::result::Result<Vec<String>, String> {
         use bashrs::linter::{Severity, lint_shell};
 
-        let script = format!("#!/bin/bash\n{}", command);
+        let (unescaped, deferred_only_vars) = Self::unescape_buildkite_vars(command);
+        let script = format!("#!/bin/bash\n{}", unescaped);
         let result = lint_shell(&script);
         let undefined_vars: Vec<String> = result
             .diagnostics
@@ -7792,7 +9007,10 @@ impl CmdExpr {
                 if let Some(start) = msg.find('\'')
                     && let Some(end) = msg[start + 1..].find('\'')
                 {
-                    return Some(msg[start + 1..start + 1 + end].to_string());
+                    let name = &msg[start + 1..start + 1 + end];
+                    if !deferred_only_vars.contains(name) {
+                        return Some(name.to_string());
+                    }
                 }
                 None
             })
@@ -7888,15 +9106,20 @@ impl CmdExpr {
         let cmd = &self.command;
         let cmd_name = &self.command_name;
 
-        if cmd_name.starts_with('/') || cmd_name.starts_with("./") || cmd_name.contains('/') {
-            quote! {
-                {
-                    ::rust_buildkite::validation::validate_path(#cmd_name);
-                    #cmd.to_string()
+        let base =
+            if cmd_name.starts_with('/') || cmd_name.starts_with("./") || cmd_name.contains('/') {
+                quote! {
+                    {
+                        ::rust_buildkite::validation::validate_path(#cmd_name);
+                        #cmd.to_string()
+                    }
                 }
-            }
-        } else {
-            quote! { #cmd.to_string() }
+            } else {
+                quote! { #cmd.to_string() }
+            };
+        match &self.env {
+            Some(env_spec) => env_spec.wrap_tokens(base, false),
+            None => base,
         }
     }
 }
@@ -7917,26 +9140,18 @@ impl CmdExpr {
 /// // Complex command with operators
 /// let c = cmd!("npm install && npm test");
 ///
-/// // With Rust format interpolation
-/// let env = "production";
-/// let c = cmd!(&format!("./deploy.sh {}", env));
+/// // With command-scoped environment
+/// let c = cmd!("echo hi", env: { unset: ["AWS_PROFILE"], set: { FOO: "bar" } });
 /// ```
 #[proc_macro]
 pub fn cmd(input: TokenStream) -> TokenStream {
-    let lit = match syn::parse::<LitStr>(input) {
-        Ok(lit) => lit,
-        Err(_) => {
-            return syn::Error::new(
-                proc_macro2::Span::call_site(),
-                "cmd! requires a string literal, e.g., cmd!(\"npm install\")",
-            )
-            .to_compile_error()
-            .into();
-        }
+    let parsed = match syn::parse::<CmdMacroInput>(input) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.to_compile_error().into(),
     };
 
-    match CmdExpr::from_lit_str(&lit) {
-        Ok(cmd_expr) => cmd_expr.to_tokens().into(),
+    match CmdExpr::from_lit_str(&parsed.command) {
+        Ok(cmd_expr) => cmd_expr.with_env(parsed.env).to_tokens().into(),
         Err(err) => err.to_compile_error().into(),
     }
 }
@@ -7957,23 +9172,15 @@ pub fn cmd(input: TokenStream) -> TokenStream {
 /// // Complex command with operators
 /// let c = bazel!("test //...");
 ///
-/// // With Rust format interpolation
-/// let target = "//cpp:hello-world";
-/// let c = bazel!(&format!("build {}", target));
+/// // With command-scoped environment
+/// let c = bazel!("run //a:b", env: MY_ENV);
 /// ```
 #[cfg(feature = "bazel")]
 #[proc_macro]
 pub fn bazel(input: TokenStream) -> TokenStream {
     let parsed = match syn::parse::<BazelMacroInput>(input) {
         Ok(p) => p,
-        Err(_) => {
-            return syn::Error::new(
-                proc_macro2::Span::call_site(),
-                "bazel! requires a string literal, e.g., bazel!(\"test //...\")",
-            )
-            .to_compile_error()
-            .into();
-        }
+        Err(err) => return err.to_compile_error().into(),
     };
 
     match BazelExpr::from_lit_str(
@@ -7982,9 +9189,61 @@ pub fn bazel(input: TokenStream) -> TokenStream {
         parsed.dry_run,
         &parsed.custom_verbs,
     ) {
-        Ok(bazel_expr) => bazel_expr.to_tokens().into(),
+        Ok(bazel_expr) => bazel_expr.with_env(parsed.env).to_tokens().into(),
         Err(err) => err.to_compile_error().into(),
     }
+}
+
+#[cfg(feature = "bazel")]
+fn expand_structured_bazel_macro(input: TokenStream, verb: &str) -> TokenStream {
+    let parser = |stream: ParseStream| {
+        StepDef::parse_structured_bazel_body(
+            stream,
+            Some(verb.to_string()),
+            proc_macro2::Span::call_site(),
+            proc_macro2::Span::call_site(),
+            false,
+            false,
+            &[],
+            &[],
+        )
+    };
+    match syn::parse::Parser::parse(parser, input) {
+        Ok((cmd_val, bep_index)) => cmd_val
+            .to_bazel_tokens_with_validation(bep_index, BazelCodegenConfig::DEFAULT)
+            .into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Build a `bazel run` command string with automatic BEP/execlog capture, safe arg quoting,
+/// `shell!(...)` escaping, and optional `cmd_env` wrapping.
+#[cfg(feature = "bazel")]
+#[proc_macro]
+pub fn bazel_run(input: TokenStream) -> TokenStream {
+    expand_structured_bazel_macro(input, "run")
+}
+
+/// Build a `bazel test` command string with automatic BEP/execlog capture, `--test_env=`
+/// forwarding from `cmd_env`, `target_pattern_file`, and dynamic `flags` spreads.
+#[cfg(feature = "bazel")]
+#[proc_macro]
+pub fn bazel_test(input: TokenStream) -> TokenStream {
+    expand_structured_bazel_macro(input, "test")
+}
+
+/// Build a `bazel build` command string with automatic BEP/execlog capture and optional `cmd_env`.
+#[cfg(feature = "bazel")]
+#[proc_macro]
+pub fn bazel_build(input: TokenStream) -> TokenStream {
+    expand_structured_bazel_macro(input, "build")
+}
+
+/// Build a `bazel query` command string with safe query-expression quoting.
+#[cfg(feature = "bazel")]
+#[proc_macro]
+pub fn bazel_query(input: TokenStream) -> TokenStream {
+    expand_structured_bazel_macro(input, "query")
 }
 
 /// Marker for compile-time expressions. Use with const values or `comptime_shell!`.
@@ -8043,15 +9302,22 @@ struct BazelMacroInput {
     validate_targets: bool,
     dry_run: bool,
     custom_verbs: Vec<String>,
+    env: Option<CmdEnvSpec>,
 }
 
 #[cfg(feature = "bazel")]
-impl Parse for BazelMacroInput {
-    fn parse(input: ParseStream) -> Result<Self> {
-        let command: LitStr = input.parse()?;
-        let mut validate_targets = true;
+impl BazelMacroInput {
+    fn parse_with_default_validate(input: ParseStream, default_validate: bool) -> Result<Self> {
+        let command: LitStr = input.parse().map_err(|_| {
+            Error::new(
+                input.span(),
+                "bazel! requires a string literal, e.g., bazel!(\"test //...\")",
+            )
+        })?;
+        let mut validate_targets = default_validate;
         let mut dry_run = false;
         let mut custom_verbs = Vec::new();
+        let mut env = None;
 
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -8080,10 +9346,13 @@ impl Parse for BazelMacroInput {
                         }
                     }
                 }
+                "env" => {
+                    env = Some(CmdEnvSpec::parse(input)?);
+                }
                 _ => {
                     return Err(Error::new(
                         key.span(),
-                        "expected 'validate_targets', 'dry_run', or 'custom_verbs'",
+                        "expected 'validate_targets', 'dry_run', 'custom_verbs', or 'env'",
                     ));
                 }
             }
@@ -8094,7 +9363,19 @@ impl Parse for BazelMacroInput {
             validate_targets,
             dry_run,
             custom_verbs,
+            env,
         })
+    }
+
+    fn parse_embedded(input: ParseStream) -> Result<Self> {
+        Self::parse_with_default_validate(input, false)
+    }
+}
+
+#[cfg(feature = "bazel")]
+impl Parse for BazelMacroInput {
+    fn parse(input: ParseStream) -> Result<Self> {
+        Self::parse_with_default_validate(input, true)
     }
 }
 
@@ -8133,6 +9414,8 @@ struct BazelExpr {
     /// Per-call overrides for BEP-capture flag injection.
     /// Default = inherit from the pipeline-level config.
     bep_overrides: BazelBepOverrides,
+    /// Optional command-scoped environment (`env: ...`).
+    env: Option<CmdEnvSpec>,
 }
 
 #[cfg(feature = "bazel")]
@@ -8289,7 +9572,20 @@ impl BazelExpr {
             undefined_vars,
             span,
             bep_overrides: BazelBepOverrides::default(),
+            env: None,
         })
+    }
+
+    fn with_env(mut self, env: Option<CmdEnvSpec>) -> Self {
+        if let Some(ref spec) = env {
+            let defined = spec.defined_var_names();
+            if !defined.is_empty() {
+                self.undefined_vars
+                    .retain(|v| !defined.contains(&v.as_str()));
+            }
+        }
+        self.env = env;
+        self
     }
 
     fn with_bep_overrides(mut self, overrides: BazelBepOverrides) -> Self {
@@ -8386,7 +9682,7 @@ impl BazelExpr {
             .collect();
         let flags_str = flags.join(" ");
 
-        if targets_str.is_empty() && flags_str.is_empty() {
+        let base = if targets_str.is_empty() && flags_str.is_empty() {
             quote! { #cmd_string.to_string() }
         } else {
             quote! {
@@ -8396,6 +9692,10 @@ impl BazelExpr {
                     #cmd_string.to_string()
                 }
             }
+        };
+        match &self.env {
+            Some(env_spec) => env_spec.wrap_tokens(base, true),
+            None => base,
         }
     }
 }
@@ -8426,12 +9726,16 @@ fn snake_to_title(s: &str) -> String {
 }
 
 struct PipelineDefAttr {
+    id: Option<String>,
+    name: Option<String>,
     branch: Option<TokenStream2>,
     cron: Option<String>,
 }
 
 impl Parse for PipelineDefAttr {
     fn parse(input: ParseStream) -> Result<Self> {
+        let mut id = None;
+        let mut name = None;
         let mut branch = None;
         let mut cron = None;
 
@@ -8440,6 +9744,14 @@ impl Parse for PipelineDefAttr {
             input.parse::<Token![=]>()?;
 
             match key.to_string().as_str() {
+                "id" => {
+                    let lit: LitStr = input.parse()?;
+                    id = Some(lit.value());
+                }
+                "name" => {
+                    let lit: LitStr = input.parse()?;
+                    name = Some(lit.value());
+                }
                 "branch" => {
                     let tokens: TokenStream2 = if input.peek(Ident) {
                         let variant: Ident = input.parse()?;
@@ -8477,7 +9789,12 @@ impl Parse for PipelineDefAttr {
             }
         }
 
-        Ok(PipelineDefAttr { branch, cron })
+        Ok(PipelineDefAttr {
+            id,
+            name,
+            branch,
+            cron,
+        })
     }
 }
 
@@ -8495,8 +9812,8 @@ pub fn register(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let fn_name = &func.sig.ident;
     let fn_name_str = fn_name.to_string();
-    let id = snake_to_pascal(&fn_name_str);
-    let name = snake_to_title(&fn_name_str);
+    let id = attr.id.unwrap_or_else(|| snake_to_pascal(&fn_name_str));
+    let name = attr.name.unwrap_or_else(|| snake_to_title(&fn_name_str));
 
     let branch_tokens = match &attr.branch {
         Some(b) => quote! { Some(#b) },
@@ -8520,6 +9837,105 @@ pub fn register(attr: TokenStream, item: TokenStream) -> TokenStream {
                 cron: #cron_tokens,
             }
         }
+    };
+
+    output.into()
+}
+
+/// Declares a typed, value-returning pipeline builder function and emits a sibling
+/// `<fn_name>_DEFINITION: rust_buildkite::PipelineDef<R>` constant for catalog registration.
+#[proc_macro_attribute]
+pub fn define_pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let attr = match syn::parse::<PipelineDefAttr>(attr) {
+        Ok(a) => a,
+        Err(e) => return e.to_compile_error().into(),
+    };
+
+    let func = match syn::parse::<syn::ItemFn>(item) {
+        Ok(f) => f,
+        Err(e) => return e.to_compile_error().into(),
+    };
+
+    if let Some(asyncness) = &func.sig.asyncness {
+        return Error::new(
+            asyncness.span,
+            "#[define_pipeline] functions cannot be async",
+        )
+        .to_compile_error()
+        .into();
+    }
+    if let Some(unsafety) = &func.sig.unsafety {
+        return Error::new(
+            unsafety.span,
+            "#[define_pipeline] functions cannot be unsafe",
+        )
+        .to_compile_error()
+        .into();
+    }
+    if let Some(abi) = &func.sig.abi {
+        return Error::new(
+            abi.extern_token.span,
+            "#[define_pipeline] functions cannot be extern",
+        )
+        .to_compile_error()
+        .into();
+    }
+    if !func.sig.generics.params.is_empty() {
+        return Error::new(
+            func.sig.generics.span(),
+            "#[define_pipeline] functions cannot be generic",
+        )
+        .to_compile_error()
+        .into();
+    }
+    if !func.sig.inputs.is_empty() {
+        return Error::new(
+            func.sig.inputs.span(),
+            "#[define_pipeline] functions must take no arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
+    let return_type = match &func.sig.output {
+        syn::ReturnType::Type(_, ty) => ty,
+        syn::ReturnType::Default => {
+            return Error::new(
+                func.sig.ident.span(),
+                "#[define_pipeline] functions must return a pipeline value or Result (not `()`)",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    let fn_name = &func.sig.ident;
+    let fn_name_str = fn_name.to_string();
+    let def_ident = Ident::new(&format!("{fn_name_str}_DEFINITION"), fn_name.span());
+    let id = attr.id.unwrap_or_else(|| snake_to_pascal(&fn_name_str));
+    let name = attr.name.unwrap_or_else(|| snake_to_title(&fn_name_str));
+
+    let branch_tokens = match &attr.branch {
+        Some(b) => quote! { Some(#b) },
+        None => quote! { None },
+    };
+
+    let cron_tokens = match &attr.cron {
+        Some(c) => quote! { Some(#c) },
+        None => quote! { None },
+    };
+
+    let output = quote! {
+        #func
+
+        #[allow(non_upper_case_globals)]
+        pub const #def_ident: ::rust_buildkite::PipelineDef<#return_type> =
+            ::rust_buildkite::PipelineDef {
+                id: #id,
+                name: #name,
+                branch: #branch_tokens,
+                cron: #cron_tokens,
+                build: #fn_name,
+            };
     };
 
     output.into()

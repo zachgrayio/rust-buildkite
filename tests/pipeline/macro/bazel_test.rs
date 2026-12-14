@@ -1803,7 +1803,7 @@ mod structured_bazel_in_commands {
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
         assert!(yaml.contains("-- --bucket my-bucket --region us-west-2"));
-        assert!(yaml.contains("-- --channel #builds"));
+        assert!(yaml.contains("-- --channel '#builds'"));
     }
 
     #[test]
@@ -1824,7 +1824,7 @@ mod structured_bazel_in_commands {
             ]
         };
         let yaml = serde_yaml::to_string(&p).unwrap();
-        assert!(yaml.contains("-- --title My Title (test) --channel C12345 --verbose"));
+        assert!(yaml.contains("-- --title 'My Title (test)' --channel C12345 --verbose"));
     }
 
     #[test]
