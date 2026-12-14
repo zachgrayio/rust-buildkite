@@ -26,23 +26,16 @@ impl FlakyTestsService {
         suite_slug: &str,
         opts: Option<FlakyTestsListOptions>,
     ) -> Result<Vec<FlakyTest>, Box<dyn std::error::Error>> {
-        let mut url_path = format!(
+        let url_path = format!(
             "v2/analytics/organizations/{}/suites/{}/flaky-tests",
             org, suite_slug
         );
 
+        let mut qb = crate::services::query::QueryBuilder::new();
         if let Some(options) = opts {
-            let mut params = Vec::new();
-            if let Some(page) = options.page {
-                params.push(format!("page={}", page));
-            }
-            if let Some(per_page) = options.per_page {
-                params.push(format!("per_page={}", per_page));
-            }
-            if !params.is_empty() {
-                url_path = format!("{}?{}", url_path, params.join("&"));
-            }
+            qb.pagination(options.page, options.per_page);
         }
+        let url_path = qb.finish(url_path);
 
         let request = self
             .inner

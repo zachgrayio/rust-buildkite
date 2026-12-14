@@ -13,6 +13,7 @@ pub mod package_registries;
 pub mod packages;
 pub mod pipeline_templates;
 pub mod pipelines;
+pub(crate) mod query;
 pub mod rate_limit;
 pub mod team_members;
 pub mod team_pipelines;

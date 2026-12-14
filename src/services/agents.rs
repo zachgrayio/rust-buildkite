@@ -23,29 +23,16 @@ impl AgentsService {
         org: &str,
         opts: Option<AgentListOptions>,
     ) -> Result<Vec<Agent>, Box<dyn std::error::Error>> {
-        let mut url = format!("v2/organizations/{}/agents", org);
+        let url = format!("v2/organizations/{}/agents", org);
 
+        let mut qb = crate::services::query::QueryBuilder::new();
         if let Some(options) = opts {
-            let mut params = Vec::new();
-            if let Some(name) = &options.name {
-                params.push(format!("name={}", name));
-            }
-            if let Some(hostname) = &options.hostname {
-                params.push(format!("hostname={}", hostname));
-            }
-            if let Some(version) = &options.version {
-                params.push(format!("version={}", version));
-            }
-            if let Some(page) = options.page {
-                params.push(format!("page={}", page));
-            }
-            if let Some(per_page) = options.per_page {
-                params.push(format!("per_page={}", per_page));
-            }
-            if !params.is_empty() {
-                url = format!("{}?{}", url, params.join("&"));
-            }
+            qb.opt("name", options.name.as_deref())
+                .opt("hostname", options.hostname.as_deref())
+                .opt("version", options.version.as_deref())
+                .pagination(options.page, options.per_page);
         }
+        let url = qb.finish(url);
 
         let response = self
             .client

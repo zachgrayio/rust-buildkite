@@ -256,15 +256,13 @@ impl NestedWaitStep {
     }
 }
 
-impl PipelineStepsItem {
-    /// Returns this step's `key`, if set.
-    pub fn key(&self) -> Option<&str> {
-        match self {
+macro_rules! impl_step_key {
+    ($self:expr $(, $extra_pat:pat => $extra_expr:expr)*) => {
+        match $self {
             Self::CommandStep(s) => s.key.as_deref().map(String::as_str),
             Self::NestedCommandStep(s) => s
                 .inner_command_step()
                 .and_then(|c| c.key.as_deref().map(String::as_str)),
-            Self::GroupStep(s) => s.key.as_deref().map(String::as_str),
             Self::BlockStep(s) => s.key.as_deref().map(String::as_str),
             Self::NestedBlockStep(s) => s
                 .block
@@ -285,7 +283,15 @@ impl PipelineStepsItem {
                 .inner_wait_step()
                 .and_then(|w| w.key.as_deref().map(String::as_str)),
             Self::StringWaitStep(_) | Self::StringBlockStep(_) | Self::StringInputStep(_) => None,
+            $($extra_pat => $extra_expr,)*
         }
+    };
+}
+
+impl PipelineStepsItem {
+    /// Returns this step's `key`, if set.
+    pub fn key(&self) -> Option<&str> {
+        impl_step_key!(self, Self::GroupStep(s) => s.key.as_deref().map(String::as_str))
     }
 
     /// Visits every [`CommandStep`] contained in this step (including children of a `GroupStep`
@@ -321,32 +327,7 @@ impl Pipeline {
 impl GroupStepsItem {
     /// Returns this group child step's `key`, if set.
     pub fn key(&self) -> Option<&str> {
-        match self {
-            Self::CommandStep(s) => s.key.as_deref().map(String::as_str),
-            Self::NestedCommandStep(s) => s
-                .inner_command_step()
-                .and_then(|c| c.key.as_deref().map(String::as_str)),
-            Self::BlockStep(s) => s.key.as_deref().map(String::as_str),
-            Self::NestedBlockStep(s) => s
-                .block
-                .as_ref()
-                .and_then(|b| b.key.as_deref().map(String::as_str)),
-            Self::InputStep(s) => s.key.as_deref().map(String::as_str),
-            Self::NestedInputStep(s) => s
-                .input
-                .as_ref()
-                .and_then(|i| i.key.as_deref().map(String::as_str)),
-            Self::TriggerStep(s) => s.key.as_deref().map(String::as_str),
-            Self::NestedTriggerStep(s) => s
-                .trigger
-                .as_ref()
-                .and_then(|t| t.key.as_deref().map(String::as_str)),
-            Self::WaitStep(s) => s.key.as_deref().map(String::as_str),
-            Self::NestedWaitStep(s) => s
-                .inner_wait_step()
-                .and_then(|w| w.key.as_deref().map(String::as_str)),
-            Self::StringWaitStep(_) | Self::StringBlockStep(_) | Self::StringInputStep(_) => None,
-        }
+        impl_step_key!(self)
     }
 
     /// Visits this item if it is a [`CommandStep`] (direct or nested).
@@ -426,6 +407,8 @@ impl Env {
 
 pub mod cmd_env;
 pub use cmd_env::CmdEnv;
+
+pub(crate) mod shell;
 
 #[doc(hidden)]
 pub mod macro_support;

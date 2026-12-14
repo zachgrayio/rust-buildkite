@@ -329,7 +329,7 @@ impl InlineUpload {
         let gate = self.gate.take();
         let rendered = self.render();
         let body = if escape {
-            rendered.replace('$', "$$")
+            crate::shell::escape_buildkite_dollars(&rendered)
         } else {
             rendered
         };
@@ -352,13 +352,8 @@ fn render_gated_command(gate: &UploadGate, upload_cmd: &str, escape_outer: bool)
     let mut lines = vec!["set -uo pipefail".to_string()];
 
     if let Some(label) = &gate.check_label {
-        let escaped = label.replace('\'', "'\\''");
-        let escaped = if escape_outer {
-            escaped.replace('$', "$$")
-        } else {
-            escaped
-        };
-        lines.push(format!("echo '--- {escaped}'"));
+        let quoted = crate::shell::single_quote_shell(&format!("--- {label}"), escape_outer);
+        lines.push(format!("echo {quoted}"));
     }
     lines.push(format!("rc=0; {check_cmd} || rc={d}?"));
     lines.push(format!("if [[ {d}rc -ne {status} ]]; then exit {d}rc; fi"));

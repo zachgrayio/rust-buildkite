@@ -26,20 +26,13 @@ impl ClusterTokensService {
         cluster_id: &str,
         options: Option<ClusterTokensListOptions>,
     ) -> Result<Vec<ClusterToken>, Box<dyn std::error::Error>> {
-        let mut url = format!("v2/organizations/{}/clusters/{}/tokens", org, cluster_id);
+        let url = format!("v2/organizations/{}/clusters/{}/tokens", org, cluster_id);
 
+        let mut qb = crate::services::query::QueryBuilder::new();
         if let Some(opts) = options {
-            let mut params = Vec::new();
-            if let Some(page) = opts.page {
-                params.push(format!("page={}", page));
-            }
-            if let Some(per_page) = opts.per_page {
-                params.push(format!("per_page={}", per_page));
-            }
-            if !params.is_empty() {
-                url = format!("{}?{}", url, params.join("&"));
-            }
+            qb.pagination(opts.page, opts.per_page);
         }
+        let url = qb.finish(url);
 
         let response = self
             .client
