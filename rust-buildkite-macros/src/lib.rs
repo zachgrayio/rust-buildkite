@@ -591,26 +591,30 @@ fn allow_internal_json(tokens: TokenStream2) -> TokenStream {
     .into()
 }
 
-#[proc_macro]
-pub fn pipeline(input: TokenStream) -> TokenStream {
-    let pipeline_def = parse_macro_input!(input as PipelineDef);
-
-    match pipeline_def.generate() {
+fn expand_json_macro<T: Parse>(
+    input: TokenStream,
+    generate: impl FnOnce(&T) -> Result<TokenStream2>,
+) -> TokenStream {
+    let parsed = match syn::parse::<T>(input) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.to_compile_error().into(),
+    };
+    match generate(&parsed) {
         Ok(tokens) => allow_internal_json(tokens),
         Err(err) => err.to_compile_error().into(),
     }
+}
+
+#[proc_macro]
+pub fn pipeline(input: TokenStream) -> TokenStream {
+    expand_json_macro(input, PipelineDef::generate)
 }
 
 /// Like [`pipeline!`], but skips static `depends_on` key validation so an uploaded fragment can
 /// depend on steps defined in the outer pipeline.
 #[proc_macro]
 pub fn pipeline_fragment(input: TokenStream) -> TokenStream {
-    let pipeline_def = parse_macro_input!(input as PipelineDef);
-
-    match pipeline_def.generate_fragment() {
-        Ok(tokens) => allow_internal_json(tokens),
-        Err(err) => err.to_compile_error().into(),
-    }
+    expand_json_macro(input, PipelineDef::generate_fragment)
 }
 
 /// Declaratively builds a `rust_buildkite::InlineUpload` for mid-build dynamic uploads.
@@ -621,12 +625,7 @@ pub fn pipeline_fragment(input: TokenStream) -> TokenStream {
 /// - `when: { command: <expr>, status: <expr>, reuse_step?: <expr>, on_reuse_failure?: <expr>, on_upload_failure?: <expr>, check_label?: <expr> }` — gates the upload on a command's exit status and optional step reuse
 #[proc_macro]
 pub fn inline_upload(input: TokenStream) -> TokenStream {
-    let pipeline_def = parse_macro_input!(input as PipelineDef);
-
-    match pipeline_def.generate_inline_upload() {
-        Ok(tokens) => allow_internal_json(tokens),
-        Err(err) => err.to_compile_error().into(),
-    }
+    expand_json_macro(input, PipelineDef::generate_inline_upload)
 }
 
 /// Composable step fragment macro returning `Vec<rust_buildkite::Step>`.
@@ -637,11 +636,7 @@ pub fn inline_upload(input: TokenStream) -> TokenStream {
 /// Runs the same compile-time `cmd!`, `bazel!`, `r#if`, path, and env validation as `pipeline!`.
 #[proc_macro]
 pub fn steps(input: TokenStream) -> TokenStream {
-    let fragment = parse_macro_input!(input as StepsFragmentDef);
-    match fragment.generate() {
-        Ok(tokens) => allow_internal_json(tokens),
-        Err(err) => err.to_compile_error().into(),
-    }
+    expand_json_macro(input, StepsFragmentDef::generate)
 }
 
 /// Declaratively builds a single `rust_buildkite::Step`.
@@ -652,11 +647,7 @@ pub fn steps(input: TokenStream) -> TokenStream {
 /// `env`) followed by a single step item.
 #[proc_macro]
 pub fn step(input: TokenStream) -> TokenStream {
-    let single = parse_macro_input!(input as SingleStepDef);
-    match single.generate() {
-        Ok(tokens) => allow_internal_json(tokens),
-        Err(err) => err.to_compile_error().into(),
-    }
+    expand_json_macro(input, SingleStepDef::generate)
 }
 
 /// Declaratively builds a single `rust_buildkite::FieldsItem` (`select { ... }` or `text { ... }`).
@@ -1200,7 +1191,6 @@ struct PipelineDef {
 }
 
 /// Parses the contents of a `steps: [...]` list.
-#[cfg(feature = "bazel")]
 fn parse_steps(content: ParseStream, custom_verbs: &[String]) -> Result<Vec<StepDef>> {
     let mut steps = Vec::new();
     while !content.is_empty() {
@@ -1210,13 +1200,6 @@ fn parse_steps(content: ParseStream, custom_verbs: &[String]) -> Result<Vec<Step
         }
     }
     Ok(steps)
-}
-
-/// Parses the contents of a `steps: [...]` list. Custom verbs need the `bazel` feature.
-#[cfg(not(feature = "bazel"))]
-fn parse_steps(content: ParseStream, _custom_verbs: &[String]) -> Result<Vec<StepDef>> {
-    let steps = Punctuated::<StepDef, Token![,]>::parse_terminated(content)?;
-    Ok(steps.into_iter().collect())
 }
 
 impl Parse for PipelineDef {
@@ -2322,7 +2305,6 @@ impl StepDef {
         Ok(None)
     }
 
-    #[cfg(feature = "bazel")]
     fn parse_with_custom_verbs(input: ParseStream, custom_verbs: &[String]) -> Result<Self> {
         if let Some(step) = Self::parse_control_or_splice(input, custom_verbs)? {
             return Ok(step);
@@ -2398,30 +2380,39 @@ impl StepDef {
                     ))
                 }
             }
+            #[cfg(feature = "bazel")]
             "bazel_command" => {
                 Self::parse_bazel_command_step(input, None, ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             "bazel_build" => {
                 Self::parse_bazel_command_step(input, Some("build"), ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             "bazel_test" => {
                 Self::parse_bazel_command_step(input, Some("test"), ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             "bazel_run" => {
                 Self::parse_bazel_command_step(input, Some("run"), ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             "bazel_query" => {
                 Self::parse_bazel_command_step(input, Some("query"), ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             "bazel_cquery" => {
                 Self::parse_bazel_command_step(input, Some("cquery"), ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             "bazel_aquery" => {
                 Self::parse_bazel_command_step(input, Some("aquery"), ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             "bazel_coverage" => {
                 Self::parse_bazel_command_step(input, Some("coverage"), ident.span(), custom_verbs)
             }
+            #[cfg(feature = "bazel")]
             other if other.starts_with("bazel_") => {
                 let verb = other.strip_prefix("bazel_").unwrap();
                 if custom_verbs.iter().any(|v| v == verb) {
@@ -2436,99 +2427,16 @@ impl StepDef {
                     ))
                 }
             }
-            other => Err(Error::new(
-                ident.span(),
-                format!(
-                    "unknown step type: '{}'. Expected: command, wait, block, input, trigger, group, bazel_command, bazel_build, bazel_test, bazel_run",
-                    other
-                ),
-            )),
-        }
-    }
-
-    #[cfg(not(feature = "bazel"))]
-    fn parse_with_custom_verbs(input: ParseStream, _custom_verbs: &[String]) -> Result<Self> {
-        if let Some(step) = Self::parse_control_or_splice(input, _custom_verbs)? {
-            return Ok(step);
-        }
-        let ident: Ident = input.parse()?;
-        let ident_str = ident.to_string();
-
-        match ident_str.as_str() {
-            "command" => {
-                if input.peek(syn::token::Brace) {
-                    Self::parse_command_object_literal(input, _custom_verbs)
-                } else if input.peek(syn::token::Paren) {
-                    Self::parse_command_fluent(input)
-                } else {
-                    Err(Error::new(
-                        ident.span(),
-                        "expected '(' or '{' after 'command'",
-                    ))
-                }
+            other => {
+                #[cfg(feature = "bazel")]
+                let expected = "command, wait, block, input, trigger, group, bazel_command, bazel_build, bazel_test, bazel_run";
+                #[cfg(not(feature = "bazel"))]
+                let expected = "command, wait, block, input, trigger, group";
+                Err(Error::new(
+                    ident.span(),
+                    format!("unknown step type: '{other}'. Expected: {expected}"),
+                ))
             }
-            "wait" => {
-                if input.peek(syn::token::Brace) {
-                    Self::parse_wait_object_literal(input)
-                } else {
-                    Ok(StepDef::Wait(WaitStepDef::default()))
-                }
-            }
-            "block" => {
-                if input.peek(syn::token::Brace) {
-                    Self::parse_block_object_literal(input)
-                } else if input.peek(syn::token::Paren) {
-                    Self::parse_block_fluent(input)
-                } else {
-                    Err(Error::new(
-                        ident.span(),
-                        "expected '(' or '{' after 'block'",
-                    ))
-                }
-            }
-            "input" => {
-                if input.peek(syn::token::Brace) {
-                    Self::parse_input_object_literal(input)
-                } else if input.peek(syn::token::Paren) {
-                    Self::parse_input_fluent(input)
-                } else {
-                    Err(Error::new(
-                        ident.span(),
-                        "expected '(' or '{' after 'input'",
-                    ))
-                }
-            }
-            "trigger" => {
-                if input.peek(syn::token::Brace) {
-                    Self::parse_trigger_object_literal(input)
-                } else if input.peek(syn::token::Paren) {
-                    Self::parse_trigger_fluent(input)
-                } else {
-                    Err(Error::new(
-                        ident.span(),
-                        "expected '(' or '{' after 'trigger'",
-                    ))
-                }
-            }
-            "group" => {
-                if input.peek(syn::token::Brace) {
-                    Self::parse_group_object_literal(input)
-                } else if input.peek(syn::token::Paren) {
-                    Self::parse_group_fluent(input)
-                } else {
-                    Err(Error::new(
-                        ident.span(),
-                        "expected '(' or '{' after 'group'",
-                    ))
-                }
-            }
-            other => Err(Error::new(
-                ident.span(),
-                format!(
-                    "unknown step type: '{}'. Expected: command, wait, block, input, trigger, group",
-                    other
-                ),
-            )),
         }
     }
 
@@ -6818,6 +6726,7 @@ enum SkipValue {
 
 /// Field definition for block/input steps
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum FieldDef {
     Text(TextFieldDef),
     Select(SelectFieldDef),
@@ -6849,6 +6758,7 @@ struct SelectFieldDef {
 
 /// Option entry for select field: literal `{ label, value }` or `..spread`
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum SelectOptionEntry {
     Literal {
         label: DynamicValue,
