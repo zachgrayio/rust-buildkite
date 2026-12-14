@@ -1766,22 +1766,58 @@ impl PipelineDef {
         Ok(())
     }
 
-    fn has_splice(steps: &[StepDef]) -> bool {
-        steps.iter().any(|step| match step {
-            StepDef::Splice(_) => true,
-            StepDef::Group(g) => Self::has_splice(&g.steps),
-            StepDef::Conditional {
-                then_steps,
-                else_steps,
-                ..
-            } => Self::has_splice(then_steps) || Self::has_splice(else_steps),
-            StepDef::ForLoop { body, .. } => Self::has_splice(body),
-            _ => false,
+    fn visit_steps_try<F>(steps: &[StepDef], recurse_groups: bool, f: &mut F) -> Result<()>
+    where
+        F: FnMut(&StepDef) -> Result<()>,
+    {
+        for step in steps {
+            f(step)?;
+            match step {
+                StepDef::Group(group) if recurse_groups => {
+                    Self::visit_steps_try(&group.steps, recurse_groups, f)?;
+                }
+                StepDef::Conditional {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    Self::visit_steps_try(then_steps, recurse_groups, f)?;
+                    Self::visit_steps_try(else_steps, recurse_groups, f)?;
+                }
+                StepDef::ForLoop { body, .. } => {
+                    Self::visit_steps_try(body, recurse_groups, f)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_command_steps_try<F>(steps: &[StepDef], mut f: F) -> Result<()>
+    where
+        F: FnMut(&CommandStepDef) -> Result<()>,
+    {
+        Self::visit_steps_try(steps, true, &mut |step| {
+            if let StepDef::Command(cmd_step) = step {
+                f(cmd_step)?;
+            }
+            Ok(())
         })
     }
 
+    fn has_splice(steps: &[StepDef]) -> bool {
+        let mut found = false;
+        let _ = Self::visit_steps_try(steps, true, &mut |step| {
+            if matches!(step, StepDef::Splice(_)) {
+                found = true;
+            }
+            Ok(())
+        });
+        found
+    }
+
     fn validate_static_depends_on(steps: &[StepDef], keys: &HashSet<String>) -> Result<()> {
-        for step in steps {
+        Self::visit_steps_try(steps, false, &mut |step| {
             for (dep, span) in step.get_depends_on() {
                 if !keys.contains(&dep) {
                     let available: Vec<_> = keys.iter().collect();
@@ -1794,22 +1830,8 @@ impl PipelineDef {
                     ));
                 }
             }
-            match step {
-                StepDef::Conditional {
-                    then_steps,
-                    else_steps,
-                    ..
-                } => {
-                    Self::validate_static_depends_on(then_steps, keys)?;
-                    Self::validate_static_depends_on(else_steps, keys)?;
-                }
-                StepDef::ForLoop { body, .. } => {
-                    Self::validate_static_depends_on(body, keys)?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn generate_pipeline(
@@ -1996,52 +2018,31 @@ impl PipelineDef {
         if should_skip_comptime_validation() {
             return Ok(());
         }
-        for step in steps {
-            match step {
-                StepDef::Command(cmd_step) => {
-                    for (cmd_name, span) in cmd_step.get_command_names() {
-                        // Skip path-based commands - they're validated by validate_paths()
-                        // Paths start with /, ./ or contain / (relative paths like dir/script.sh)
-                        if cmd_name.starts_with('/')
-                            || cmd_name.starts_with("./")
-                            || cmd_name.contains('/')
-                        {
-                            continue;
-                        }
+        Self::visit_command_steps_try(steps, |cmd_step| {
+            for (cmd_name, span) in cmd_step.get_command_names() {
+                // Skip path-based commands - they're validated by validate_paths()
+                // Paths start with /, ./ or contain / (relative paths like dir/script.sh)
+                if cmd_name.starts_with('/') || cmd_name.starts_with("./") || cmd_name.contains('/')
+                {
+                    continue;
+                }
 
-                        if !allowed.contains(cmd_name.as_str()) {
-                            let mut available: Vec<_> = allowed.iter().copied().collect();
-                            available.sort();
-                            return Err(Error::new(
-                                span,
-                                format!(
-                                    "Command '{}' is not in allowed_commands list.\n\
-                                     Available commands: {:?}\n\
-                                     Add '{}' to allowed_commands or use a different command.",
-                                    cmd_name, available, cmd_name
-                                ),
-                            ));
-                        }
-                    }
+                if !allowed.contains(cmd_name.as_str()) {
+                    let mut available: Vec<_> = allowed.iter().copied().collect();
+                    available.sort();
+                    return Err(Error::new(
+                        span,
+                        format!(
+                            "Command '{}' is not in allowed_commands list.\n\
+                             Available commands: {:?}\n\
+                             Add '{}' to allowed_commands or use a different command.",
+                            cmd_name, available, cmd_name
+                        ),
+                    ));
                 }
-                StepDef::Group(group) => {
-                    Self::validate_commands(&group.steps, allowed)?;
-                }
-                StepDef::Conditional {
-                    then_steps,
-                    else_steps,
-                    ..
-                } => {
-                    Self::validate_commands(then_steps, allowed)?;
-                    Self::validate_commands(else_steps, allowed)?;
-                }
-                StepDef::ForLoop { body, .. } => {
-                    Self::validate_commands(body, allowed)?;
-                }
-                _ => {}
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Validate that path-based commands (./script.sh, /usr/bin/env, dir/script.sh) exist at compile time.
@@ -2050,38 +2051,19 @@ impl PipelineDef {
         if should_skip_comptime_validation() {
             return Ok(());
         }
-        for step in steps {
-            match step {
-                StepDef::Command(cmd_step) => {
-                    for (cmd_name, span) in cmd_step.get_command_names() {
-                        // Check paths: absolute (/path), explicit relative (./path), or implicit relative (dir/path)
-                        if (cmd_name.starts_with('/')
-                            || cmd_name.starts_with("./")
-                            || cmd_name.contains('/'))
-                            && let Err(e) = CmdExpr::validate_path_exists(&cmd_name, allow_missing)
-                        {
-                            return Err(Error::new(span, e));
-                        }
-                    }
+        Self::visit_command_steps_try(steps, |cmd_step| {
+            for (cmd_name, span) in cmd_step.get_command_names() {
+                // Check paths: absolute (/path), explicit relative (./path), or implicit relative (dir/path)
+                if (cmd_name.starts_with('/')
+                    || cmd_name.starts_with("./")
+                    || cmd_name.contains('/'))
+                    && let Err(e) = CmdExpr::validate_path_exists(&cmd_name, allow_missing)
+                {
+                    return Err(Error::new(span, e));
                 }
-                StepDef::Group(group) => {
-                    Self::validate_paths(&group.steps, allow_missing)?;
-                }
-                StepDef::Conditional {
-                    then_steps,
-                    else_steps,
-                    ..
-                } => {
-                    Self::validate_paths(then_steps, allow_missing)?;
-                    Self::validate_paths(else_steps, allow_missing)?;
-                }
-                StepDef::ForLoop { body, .. } => {
-                    Self::validate_paths(body, allow_missing)?;
-                }
-                _ => {}
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Validate that environment variables used in commands are defined.
@@ -2123,51 +2105,32 @@ impl PipelineDef {
     }
 
     fn validate_env_vars_in_steps(steps: &[StepDef], allowed: &HashSet<String>) -> Result<()> {
-        for step in steps {
-            match step {
-                StepDef::Command(cmd_step) => {
-                    let mut step_allowed = allowed.clone();
-                    for (name, _) in &cmd_step.env {
-                        step_allowed.insert(name.clone());
-                    }
-
-                    for cmd_value in &cmd_step.commands {
-                        let span = cmd_value.span();
-                        let undefined_vars = cmd_value.get_undefined_vars();
-
-                        for var in undefined_vars {
-                            if !step_allowed.contains(var) {
-                                return Err(Error::new(
-                                    span,
-                                    format!(
-                                        "Environment variable '{}' is not defined.\n\
-                                         Add it to pipeline env: env: {{ {}: \"value\" }}\n\
-                                         Or allow it: expect_env: [\"{}\"]",
-                                        var, var, var
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-                StepDef::Group(group) => {
-                    Self::validate_env_vars_in_steps(&group.steps, allowed)?;
-                }
-                StepDef::Conditional {
-                    then_steps,
-                    else_steps,
-                    ..
-                } => {
-                    Self::validate_env_vars_in_steps(then_steps, allowed)?;
-                    Self::validate_env_vars_in_steps(else_steps, allowed)?;
-                }
-                StepDef::ForLoop { body, .. } => {
-                    Self::validate_env_vars_in_steps(body, allowed)?;
-                }
-                _ => {}
+        Self::visit_command_steps_try(steps, |cmd_step| {
+            let mut step_allowed = allowed.clone();
+            for (name, _) in &cmd_step.env {
+                step_allowed.insert(name.clone());
             }
-        }
-        Ok(())
+
+            for cmd_value in &cmd_step.commands {
+                let span = cmd_value.span();
+                let undefined_vars = cmd_value.get_undefined_vars();
+
+                for var in undefined_vars {
+                    if !step_allowed.contains(var) {
+                        return Err(Error::new(
+                            span,
+                            format!(
+                                "Environment variable '{}' is not defined.\n\
+                                 Add it to pipeline env: env: {{ {}: \"value\" }}\n\
+                                 Or allow it: expect_env: [\"{}\"]",
+                                var, var, var
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     fn collect_used_env_vars(&self, steps: &[StepDef]) -> HashSet<String> {
@@ -2179,47 +2142,21 @@ impl PipelineDef {
         }
 
         let mut used = HashSet::new();
-        Self::collect_used_env_vars_from_steps(steps, &allowed, &mut used);
-        used
-    }
-
-    fn collect_used_env_vars_from_steps(
-        steps: &[StepDef],
-        allowed: &HashSet<String>,
-        used: &mut HashSet<String>,
-    ) {
-        for step in steps {
-            match step {
-                StepDef::Command(cmd_step) => {
-                    let mut step_allowed = allowed.clone();
-                    for (name, _) in &cmd_step.env {
-                        step_allowed.insert(name.clone());
-                    }
-                    for cmd_value in &cmd_step.commands {
-                        for var in cmd_value.get_undefined_vars() {
-                            if !step_allowed.contains(var) {
-                                used.insert(var.clone());
-                            }
-                        }
-                    }
-                }
-                StepDef::Group(group) => {
-                    Self::collect_used_env_vars_from_steps(&group.steps, allowed, used);
-                }
-                StepDef::Conditional {
-                    then_steps,
-                    else_steps,
-                    ..
-                } => {
-                    Self::collect_used_env_vars_from_steps(then_steps, allowed, used);
-                    Self::collect_used_env_vars_from_steps(else_steps, allowed, used);
-                }
-                StepDef::ForLoop { body, .. } => {
-                    Self::collect_used_env_vars_from_steps(body, allowed, used);
-                }
-                _ => {}
+        let _ = Self::visit_command_steps_try(steps, |cmd_step| {
+            let mut step_allowed = allowed.clone();
+            for (name, _) in &cmd_step.env {
+                step_allowed.insert(name.clone());
             }
-        }
+            for cmd_value in &cmd_step.commands {
+                for var in cmd_value.get_undefined_vars() {
+                    if !step_allowed.contains(var) {
+                        used.insert(var.clone());
+                    }
+                }
+            }
+            Ok(())
+        });
+        used
     }
 }
 
@@ -3765,14 +3702,14 @@ impl StepDef {
                     }
                 }
                 "cmd_env" | "env" => {
-                    cmd_env = Some(CmdEnvSpec::parse(&cmd_content)?);
+                    cmd_env = Some(CmdEnvSpec::parse(cmd_content)?);
                 }
                 "target_patterns" | "query" => {
                     target_patterns_span = Some(cmd_field.span());
-                    target_patterns = Some(DynamicValue::parse(&cmd_content)?);
+                    target_patterns = Some(DynamicValue::parse(cmd_content)?);
                 }
                 "target_pattern_file" => {
-                    let tpf = DynamicValue::parse(&cmd_content)?;
+                    let tpf = DynamicValue::parse(cmd_content)?;
                     match tpf {
                         DynamicValue::Literal(s) => {
                             extra_flags.push(format!("--target_pattern_file={s}"));
@@ -3813,7 +3750,7 @@ impl StepDef {
                             dynamic_flags.extend(parsed);
                         }
                     } else {
-                        flags_value = Some(DynamicValue::parse(&cmd_content)?);
+                        flags_value = Some(DynamicValue::parse(cmd_content)?);
                     }
                 }
                 "config" => {
@@ -3897,7 +3834,7 @@ impl StepDef {
                     bep_index = val.base10_parse()?;
                 }
                 "args" => {
-                    BazelArgItem::parse_field(&cmd_content, &mut cmd_args)?;
+                    BazelArgItem::parse_field(cmd_content, &mut cmd_args)?;
                 }
                 other => {
                     return Err(Error::new(
@@ -4861,37 +4798,77 @@ impl StepDef {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StepTarget {
+    TopLevel,
+    Group,
+}
+
+#[derive(Clone, Copy)]
+struct StepExpandCtx<'a> {
+    default_plugins: &'a [PluginConfigValue],
+    bazel_config: BazelCodegenConfig,
+    target: StepTarget,
+}
+
+impl<'a> StepExpandCtx<'a> {
+    fn top_level(
+        default_plugins: &'a [PluginConfigValue],
+        bazel_config: BazelCodegenConfig,
+    ) -> Self {
+        Self {
+            default_plugins,
+            bazel_config,
+            target: StepTarget::TopLevel,
+        }
+    }
+
+    fn group(default_plugins: &'a [PluginConfigValue], bazel_config: BazelCodegenConfig) -> Self {
+        Self {
+            default_plugins,
+            bazel_config,
+            target: StepTarget::Group,
+        }
+    }
+}
+
 impl ToTokens for StepDef {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
-        let step_tokens = match self {
-            StepDef::Command(c) => c.to_tokens_inner(),
-            StepDef::Wait(w) => w.to_tokens_inner(),
-            StepDef::Block(b) => b.to_tokens_inner(),
-            StepDef::Input(i) => i.to_tokens_inner(),
-            StepDef::Trigger(t) => t.to_tokens_inner(),
-            StepDef::Group(g) => g.to_tokens_inner(),
-            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
-                quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
-            }
-        };
-        tokens.extend(step_tokens);
+        let ctx = StepExpandCtx::top_level(&[], BazelCodegenConfig::DEFAULT);
+        tokens.extend(self.to_item_tokens(ctx));
     }
 }
 
 impl StepDef {
-    /// Generate tokens for this step as a GroupStepsItem (used for nested steps in groups)
-    #[allow(dead_code)]
-    fn to_group_step_tokens(&self) -> TokenStream2 {
-        match self {
-            StepDef::Command(c) => c.to_group_step_tokens(),
-            StepDef::Wait(w) => w.to_group_step_tokens(),
-            StepDef::Block(b) => b.to_group_step_tokens(),
-            StepDef::Input(i) => i.to_group_step_tokens(),
-            StepDef::Trigger(t) => t.to_group_step_tokens(),
-            StepDef::Group(_) => {
+    fn to_item_tokens(&self, ctx: StepExpandCtx<'_>) -> TokenStream2 {
+        match (self, ctx.target) {
+            (StepDef::Command(c), StepTarget::TopLevel) => c
+                .to_tokens_with_default_plugins_and_bazel_config(
+                    ctx.default_plugins,
+                    ctx.bazel_config,
+                ),
+            (StepDef::Command(c), StepTarget::Group) => c
+                .to_group_step_tokens_with_default_plugins_and_bazel_config(
+                    ctx.default_plugins,
+                    ctx.bazel_config,
+                ),
+            (StepDef::Wait(w), StepTarget::TopLevel) => w.to_tokens_inner(),
+            (StepDef::Wait(w), StepTarget::Group) => w.to_group_step_tokens(),
+            (StepDef::Block(b), StepTarget::TopLevel) => b.to_tokens_inner(),
+            (StepDef::Block(b), StepTarget::Group) => b.to_group_step_tokens(),
+            (StepDef::Input(i), StepTarget::TopLevel) => i.to_tokens_inner(),
+            (StepDef::Input(i), StepTarget::Group) => i.to_group_step_tokens(),
+            (StepDef::Trigger(t), StepTarget::TopLevel) => t.to_tokens_inner(),
+            (StepDef::Trigger(t), StepTarget::Group) => t.to_group_step_tokens(),
+            (StepDef::Group(g), StepTarget::TopLevel) => g
+                .to_tokens_with_default_plugins_and_bazel_config(
+                    ctx.default_plugins,
+                    ctx.bazel_config,
+                ),
+            (StepDef::Group(_), StepTarget::Group) => {
                 quote! { compile_error!("Groups cannot be nested inside other groups") }
             }
-            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
+            (StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. }, _) => {
                 quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
             }
         }
@@ -4903,43 +4880,48 @@ impl StepDef {
         default_plugins: &[PluginConfigValue],
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
-        match self {
-            StepDef::Command(c) => {
-                c.to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config)
-            }
-            StepDef::Wait(w) => w.to_tokens_inner(),
-            StepDef::Block(b) => b.to_tokens_inner(),
-            StepDef::Input(i) => i.to_tokens_inner(),
-            StepDef::Trigger(t) => t.to_tokens_inner(),
-            StepDef::Group(g) => {
-                g.to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config)
-            }
-            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
-                quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
-            }
-        }
+        self.to_item_tokens(StepExpandCtx::top_level(default_plugins, bazel_config))
     }
 
-    /// Generate tokens for this step as a GroupStepsItem with default plugins
-    fn to_group_step_tokens_with_default_plugins_and_bazel_config(
-        &self,
-        default_plugins: &[PluginConfigValue],
-        bazel_config: BazelCodegenConfig,
-    ) -> TokenStream2 {
+    /// Emit a statement appending this step (or splice/if/for) into `__steps`.
+    fn to_push_tokens(&self, ctx: StepExpandCtx<'_>) -> TokenStream2 {
         match self {
-            StepDef::Command(c) => c.to_group_step_tokens_with_default_plugins_and_bazel_config(
-                default_plugins,
-                bazel_config,
-            ),
-            StepDef::Wait(w) => w.to_group_step_tokens(),
-            StepDef::Block(b) => b.to_group_step_tokens(),
-            StepDef::Input(i) => i.to_group_step_tokens(),
-            StepDef::Trigger(t) => t.to_group_step_tokens(),
-            StepDef::Group(_) => {
-                quote! { compile_error!("Groups cannot be nested inside other groups") }
+            StepDef::Splice(expr) => match ctx.target {
+                StepTarget::TopLevel => quote! {
+                    __steps.extend((#expr).into_iter().map(::std::convert::Into::into));
+                },
+                StepTarget::Group => quote! {
+                    for __item in #expr {
+                        __steps.push(
+                            ::std::convert::TryInto::try_into(__item)
+                                .expect("cannot splice a group step inside another group"),
+                        );
+                    }
+                },
+            },
+            StepDef::Conditional {
+                cond,
+                then_steps,
+                else_steps,
+            } => {
+                let then_stmts: Vec<TokenStream2> =
+                    then_steps.iter().map(|s| s.to_push_tokens(ctx)).collect();
+                if else_steps.is_empty() {
+                    quote! { if #cond { #(#then_stmts)* } }
+                } else {
+                    let else_stmts: Vec<TokenStream2> =
+                        else_steps.iter().map(|s| s.to_push_tokens(ctx)).collect();
+                    quote! { if #cond { #(#then_stmts)* } else { #(#else_stmts)* } }
+                }
             }
-            StepDef::Splice(_) | StepDef::Conditional { .. } | StepDef::ForLoop { .. } => {
-                quote! { compile_error!("splice, if, and for are only valid inside a steps list") }
+            StepDef::ForLoop { pat, iter, body } => {
+                let body_stmts: Vec<TokenStream2> =
+                    body.iter().map(|s| s.to_push_tokens(ctx)).collect();
+                quote! { for #pat in #iter { #(#body_stmts)* } }
+            }
+            other => {
+                let item = other.to_item_tokens(ctx);
+                quote! { __steps.push(#item); }
             }
         }
     }
@@ -4950,57 +4932,7 @@ impl StepDef {
         default_plugins: &[PluginConfigValue],
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
-        match self {
-            StepDef::Splice(expr) => {
-                quote! { __steps.extend((#expr).into_iter().map(::std::convert::Into::into)); }
-            }
-            StepDef::Conditional {
-                cond,
-                then_steps,
-                else_steps,
-            } => {
-                let then_stmts: Vec<TokenStream2> = then_steps
-                    .iter()
-                    .map(|s| {
-                        s.to_push_tokens_with_default_plugins_and_bazel_config(
-                            default_plugins,
-                            bazel_config,
-                        )
-                    })
-                    .collect();
-                if else_steps.is_empty() {
-                    quote! { if #cond { #(#then_stmts)* } }
-                } else {
-                    let else_stmts: Vec<TokenStream2> = else_steps
-                        .iter()
-                        .map(|s| {
-                            s.to_push_tokens_with_default_plugins_and_bazel_config(
-                                default_plugins,
-                                bazel_config,
-                            )
-                        })
-                        .collect();
-                    quote! { if #cond { #(#then_stmts)* } else { #(#else_stmts)* } }
-                }
-            }
-            StepDef::ForLoop { pat, iter, body } => {
-                let body_stmts: Vec<TokenStream2> = body
-                    .iter()
-                    .map(|s| {
-                        s.to_push_tokens_with_default_plugins_and_bazel_config(
-                            default_plugins,
-                            bazel_config,
-                        )
-                    })
-                    .collect();
-                quote! { for #pat in #iter { #(#body_stmts)* } }
-            }
-            other => {
-                let item = other
-                    .to_tokens_with_default_plugins_and_bazel_config(default_plugins, bazel_config);
-                quote! { __steps.push(#item); }
-            }
-        }
+        self.to_push_tokens(StepExpandCtx::top_level(default_plugins, bazel_config))
     }
 
     /// Emit a statement appending this step (or splice/if/for) into a group's `__steps`.
@@ -5009,64 +4941,7 @@ impl StepDef {
         default_plugins: &[PluginConfigValue],
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
-        match self {
-            StepDef::Splice(expr) => quote! {
-                for __item in #expr {
-                    __steps.push(
-                        ::std::convert::TryInto::try_into(__item)
-                            .expect("cannot splice a group step inside another group"),
-                    );
-                }
-            },
-            StepDef::Conditional {
-                cond,
-                then_steps,
-                else_steps,
-            } => {
-                let then_stmts: Vec<TokenStream2> = then_steps
-                    .iter()
-                    .map(|s| {
-                        s.to_group_push_tokens_with_default_plugins_and_bazel_config(
-                            default_plugins,
-                            bazel_config,
-                        )
-                    })
-                    .collect();
-                if else_steps.is_empty() {
-                    quote! { if #cond { #(#then_stmts)* } }
-                } else {
-                    let else_stmts: Vec<TokenStream2> = else_steps
-                        .iter()
-                        .map(|s| {
-                            s.to_group_push_tokens_with_default_plugins_and_bazel_config(
-                                default_plugins,
-                                bazel_config,
-                            )
-                        })
-                        .collect();
-                    quote! { if #cond { #(#then_stmts)* } else { #(#else_stmts)* } }
-                }
-            }
-            StepDef::ForLoop { pat, iter, body } => {
-                let body_stmts: Vec<TokenStream2> = body
-                    .iter()
-                    .map(|s| {
-                        s.to_group_push_tokens_with_default_plugins_and_bazel_config(
-                            default_plugins,
-                            bazel_config,
-                        )
-                    })
-                    .collect();
-                quote! { for #pat in #iter { #(#body_stmts)* } }
-            }
-            other => {
-                let item = other.to_group_step_tokens_with_default_plugins_and_bazel_config(
-                    default_plugins,
-                    bazel_config,
-                );
-                quote! { __steps.push(#item); }
-            }
-        }
+        self.to_push_tokens(StepExpandCtx::group(default_plugins, bazel_config))
     }
 }
 #[derive(Default)]
@@ -6553,6 +6428,7 @@ impl SoftFailDef {
     }
 }
 
+#[derive(Default)]
 struct CommandStepDef {
     commands: Vec<CommandValue>,
     runtime_commands: Option<syn::Expr>,
@@ -7077,33 +6953,7 @@ impl CommandStepDef {
     fn new_with_cmd(cmd_expr: CmdExpr) -> Self {
         Self {
             commands: vec![CommandValue::from_cmd(cmd_expr)],
-            runtime_commands: None,
-            label: None,
-            key: None,
-            depends_on: Vec::new(),
-            explicit_empty_depends_on: false,
-            env: Vec::new(),
-            timeout_in_minutes: None,
-            soft_fail: SoftFailDef::None,
-            parallelism: None,
-            artifact_paths: Vec::new(),
-            agents: Vec::new(),
-            branches: Vec::new(),
-            if_condition: None,
-            cache: None,
-            retry: None,
-            plugins: Vec::new(),
-            extra_plugins: Vec::new(),
-            no_default_plugins: false,
-            preset: None,
-            if_changed: None,
-            notify: Vec::new(),
-            matrix: None,
-            concurrency: None,
-            concurrency_group: None,
-            skip: None,
-            priority: None,
-            allow_dependency_failure: false,
+            ..Self::default()
         }
     }
 
@@ -7111,67 +6961,12 @@ impl CommandStepDef {
     fn new_with_bazel(bazel_expr: BazelExpr) -> Self {
         Self {
             commands: vec![CommandValue::from_bazel(bazel_expr)],
-            runtime_commands: None,
-            label: None,
-            key: None,
-            depends_on: Vec::new(),
-            explicit_empty_depends_on: false,
-            env: Vec::new(),
-            timeout_in_minutes: None,
-            soft_fail: SoftFailDef::None,
-            parallelism: None,
-            artifact_paths: Vec::new(),
-            agents: Vec::new(),
-            branches: Vec::new(),
-            if_condition: None,
-            cache: None,
-            retry: None,
-            plugins: Vec::new(),
-            extra_plugins: Vec::new(),
-            no_default_plugins: false,
-            preset: None,
-            if_changed: None,
-            notify: Vec::new(),
-            matrix: None,
-            concurrency: None,
-            concurrency_group: None,
-            skip: None,
-            priority: None,
-            allow_dependency_failure: false,
+            ..Self::default()
         }
     }
 
     fn new_empty() -> Self {
-        Self {
-            commands: Vec::new(),
-            runtime_commands: None,
-            label: None,
-            key: None,
-            depends_on: Vec::new(),
-            explicit_empty_depends_on: false,
-            env: Vec::new(),
-            timeout_in_minutes: None,
-            soft_fail: SoftFailDef::None,
-            parallelism: None,
-            artifact_paths: Vec::new(),
-            agents: Vec::new(),
-            branches: Vec::new(),
-            if_condition: None,
-            cache: None,
-            retry: None,
-            plugins: Vec::new(),
-            extra_plugins: Vec::new(),
-            no_default_plugins: false,
-            preset: None,
-            if_changed: None,
-            notify: Vec::new(),
-            matrix: None,
-            concurrency: None,
-            concurrency_group: None,
-            skip: None,
-            priority: None,
-            allow_dependency_failure: false,
-        }
+        Self::default()
     }
 
     fn get_command_names(&self) -> Vec<(String, proc_macro2::Span)> {
@@ -7361,10 +7156,6 @@ impl CommandStepDef {
 
     fn artifact_paths_tokens(&self) -> TokenStream2 {
         ArtifactPathEntry::list_tokens(&self.artifact_paths)
-    }
-
-    fn to_tokens_inner(&self) -> TokenStream2 {
-        self.to_tokens_with_default_plugins_and_bazel_config(&[], BazelCodegenConfig::DEFAULT)
     }
 
     /// Embeds this step as a serde_json::Value for use in another plugins' config,
@@ -7626,13 +7417,6 @@ impl CommandStepDef {
                     .expect("command step construction failed")
             )
         }
-    }
-
-    fn to_group_step_tokens(&self) -> TokenStream2 {
-        self.to_group_step_tokens_with_default_plugins_and_bazel_config(
-            &[],
-            BazelCodegenConfig::DEFAULT,
-        )
     }
 
     /// Generate tokens for GroupStepsItem::CommandStep with default plugins
@@ -8461,93 +8245,6 @@ impl GroupStepDef {
             skip: None,
             notify: Vec::new(),
             allow_dependency_failure: false,
-        }
-    }
-
-    fn to_tokens_inner(&self) -> TokenStream2 {
-        let label = self.label.as_ref().expect("group label must be set");
-
-        let key_tokens = if let Some(key) = &self.key {
-            let key_value = key.to_tokens();
-            quote! { .key(Some(#key_value.try_into().expect("invalid key"))) }
-        } else {
-            quote! {}
-        };
-
-        let depends_on_tokens = DependsOnEntry::list_tokens(&self.depends_on, false);
-
-        let nested_steps: Vec<TokenStream2> = self
-            .steps
-            .iter()
-            .map(|s| {
-                s.to_group_push_tokens_with_default_plugins_and_bazel_config(
-                    &[],
-                    BazelCodegenConfig::DEFAULT,
-                )
-            })
-            .collect();
-        let steps_tokens = quote! {
-            .steps(::rust_buildkite::GroupSteps({
-                let mut __steps = ::std::vec::Vec::new();
-                #(#nested_steps)*
-                __steps
-            }))
-        };
-
-        let if_tokens = if let Some(condition) = &self.if_condition {
-            quote! { .if_(Some(::rust_buildkite::If(#condition.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let skip_tokens = match &self.skip {
-            Some(SkipValue::Bool(true)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(true))) }
-            }
-            Some(SkipValue::Bool(false)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(false))) }
-            }
-            Some(SkipValue::Reason(reason)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::String(#reason.parse().expect("invalid skip reason")))) }
-            }
-            None => quote! {},
-        };
-
-        let notify_tokens = if !self.notify.is_empty() {
-            let notify_values: Vec<TokenStream2> =
-                self.notify.iter().map(|n| n.to_json_tokens()).collect();
-            quote! {
-                .notify({
-                    let __notify_array = vec![#(#notify_values),*];
-                    Some(::rust_buildkite::BuildNotify(__notify_array.into_iter().map(|v| {
-                        ::rust_buildkite::serde_json::from_value(v).expect("invalid notify")
-                    }).collect()))
-                })
-            }
-        } else {
-            quote! {}
-        };
-
-        let allow_dependency_failure_tokens = if self.allow_dependency_failure {
-            quote! { .allow_dependency_failure(Some(::rust_buildkite::AllowDependencyFailure(true))) }
-        } else {
-            quote! {}
-        };
-
-        quote! {
-            ::rust_buildkite::PipelineStepsItem::GroupStep(
-                ::rust_buildkite::GroupStep::builder()
-                    .group(Some(#label.to_string()))
-                    #key_tokens
-                    #depends_on_tokens
-                    #steps_tokens
-                    #if_tokens
-                    #skip_tokens
-                    #notify_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("group step construction failed")
-            )
         }
     }
 
