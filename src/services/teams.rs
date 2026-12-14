@@ -23,23 +23,14 @@ impl TeamsService {
         org: &str,
         opts: Option<TeamsListOptions>,
     ) -> Result<Vec<Team>, Box<dyn std::error::Error>> {
-        let mut url = format!("v2/organizations/{}/teams", org);
+        let url = format!("v2/organizations/{}/teams", org);
 
+        let mut qb = crate::services::query::QueryBuilder::new();
         if let Some(options) = opts {
-            let mut params = Vec::new();
-            if let Some(page) = options.page {
-                params.push(format!("page={}", page));
-            }
-            if let Some(per_page) = options.per_page {
-                params.push(format!("per_page={}", per_page));
-            }
-            if let Some(user_id) = options.user_id {
-                params.push(format!("user_id={}", user_id));
-            }
-            if !params.is_empty() {
-                url = format!("{}?{}", url, params.join("&"));
-            }
+            qb.pagination(options.page, options.per_page)
+                .opt("user_id", options.user_id);
         }
+        let url = qb.finish(url);
 
         let response = self
             .client

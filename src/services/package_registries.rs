@@ -118,26 +118,18 @@ impl PackageRegistriesService {
         registry_slug: &str,
         opts: Option<RegistryPackagesOptions>,
     ) -> Result<RegistryPackages, Box<dyn std::error::Error>> {
-        let mut path = format!(
+        let path = format!(
             "v2/packages/organizations/{}/registries/{}/packages",
             org, registry_slug
         );
 
+        let mut qb = crate::services::query::QueryBuilder::new();
         if let Some(options) = opts {
-            let mut params = Vec::new();
-            if let Some(before) = options.before {
-                params.push(format!("before={}", before));
-            }
-            if let Some(after) = options.after {
-                params.push(format!("after={}", after));
-            }
-            if let Some(per_page) = options.per_page {
-                params.push(format!("per_page={}", per_page));
-            }
-            if !params.is_empty() {
-                path = format!("{}?{}", path, params.join("&"));
-            }
+            qb.opt("before", options.before)
+                .opt("after", options.after)
+                .opt("per_page", options.per_page);
         }
+        let path = qb.finish(path);
 
         let request = self.client.new_request(reqwest::Method::GET, &path).await?;
         let response = request.send().await?.buildkite_error_for_status().await?;

@@ -29,20 +29,22 @@ impl fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
+fn pipeline_to_value(pipeline: &Pipeline) -> serde_json::Value {
+    serde_json::to_value(pipeline).expect("pipeline serializes to JSON")
+}
+
 /// Validates step keys and `depends_on` edges of a constructed [`Pipeline`].
 ///
 /// `external_keys` lists keys that are expected to exist in the Buildkite build outside this
 /// pipeline upload (for example, steps created before a dynamic `buildkite-agent pipeline upload`).
 pub fn validate_graph(pipeline: &Pipeline, external_keys: &[&str]) -> Result<(), Vec<GraphError>> {
-    let value = serde_json::to_value(pipeline).expect("pipeline serializes to JSON");
-    validate_graph_value(&value, external_keys)
+    validate_graph_value(&pipeline_to_value(pipeline), external_keys)
 }
 
 /// Validates structural graph invariants that are always illegal in Buildkite — duplicate step
 /// keys and dependency cycles — without flagging references to externally uploaded step keys.
 pub fn validate_graph_structure(pipeline: &Pipeline) -> Result<(), Vec<GraphError>> {
-    let value = serde_json::to_value(pipeline).expect("pipeline serializes to JSON");
-    validate_graph_value_inner(&value, &[], false)
+    validate_graph_value_inner(&pipeline_to_value(pipeline), &[], false)
 }
 
 /// Same as [`validate_graph`], operating on a serialized pipeline `serde_json::Value`.

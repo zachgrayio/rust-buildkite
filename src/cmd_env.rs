@@ -85,7 +85,7 @@ fn shell_value(value: &str) -> String {
     if is_plain {
         value.to_string()
     } else {
-        format!("'{}'", value.replace('\'', "'\\''").replace('$', "$$"))
+        crate::shell::single_quote_shell(value, true)
     }
 }
 
@@ -111,10 +111,8 @@ pub fn quote_buildkite_arg(s: &str) -> String {
         out.push('"');
         return out;
     }
-    let body = s
-        .replace('\'', r"'\''")
-        .replace(r"\$", r"\''$")
-        .replace('$', "$$");
+    let body = crate::shell::escape_single_quotes(s).replace(r"\$", r"\''$");
+    let body = crate::shell::escape_buildkite_dollars(&body);
     format!("'{body}'")
 }
 
@@ -122,7 +120,7 @@ pub fn quote_buildkite_arg(s: &str) -> String {
 /// allowing shell syntax such as `"$BUILDKITE_BRANCH"` or `$(...)` to expand on the job agent.
 #[must_use]
 pub fn escape_buildkite_dollars(s: &str) -> String {
-    s.replace('$', "$$")
+    crate::shell::escape_buildkite_dollars(s)
 }
 
 fn insert_bazel_test_env(command: &str, set: &[(&str, &str)]) -> String {
