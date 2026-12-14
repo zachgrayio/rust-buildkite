@@ -1065,7 +1065,7 @@ impl TriggerStepDef {
         }
     }
 
-    pub(crate) fn to_tokens_inner(&self) -> TokenStream2 {
+    fn to_trigger_step_tokens(&self) -> TokenStream2 {
         let pipeline = self
             .pipeline
             .as_ref()
@@ -1206,183 +1206,31 @@ impl TriggerStepDef {
         };
 
         quote! {
-            ::rust_buildkite::PipelineStepsItem::TriggerStep(
-                ::rust_buildkite::TriggerStep::builder()
-                    .trigger(#pipeline.to_string())
-                    #label_tokens
-                    #key_tokens
-                    #depends_on_tokens
-                    #async_tokens
-                    #build_tokens
-                    #branches_tokens
-                    #if_tokens
-                    #skip_tokens
-                    #soft_fail_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("trigger step construction failed")
-            )
+            ::rust_buildkite::TriggerStep::builder()
+                .trigger(#pipeline.to_string())
+                #label_tokens
+                #key_tokens
+                #depends_on_tokens
+                #async_tokens
+                #build_tokens
+                #branches_tokens
+                #if_tokens
+                #skip_tokens
+                #soft_fail_tokens
+                #allow_dependency_failure_tokens
+                .try_into()
+                .expect("trigger step construction failed")
         }
     }
 
+    pub(crate) fn to_tokens_inner(&self) -> TokenStream2 {
+        let step = self.to_trigger_step_tokens();
+        quote! { ::rust_buildkite::PipelineStepsItem::TriggerStep(#step) }
+    }
+
     pub(crate) fn to_group_step_tokens(&self) -> TokenStream2 {
-        let pipeline = self
-            .pipeline
-            .as_ref()
-            .expect("trigger pipeline must be set");
-
-        let label_tokens = if let Some(label) = &self.label {
-            quote! { .label(Some(::rust_buildkite::Label(#label.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let key_tokens = if let Some(key) = &self.key {
-            let key_value = key.to_tokens();
-            quote! { .key(Some(#key_value.try_into().expect("invalid key"))) }
-        } else {
-            quote! {}
-        };
-
-        let depends_on_tokens = if !self.depends_on.is_empty() {
-            let deps: Vec<_> = self.depends_on.iter().map(|(d, _)| d).collect();
-            quote! {
-                .depends_on(Some(::rust_buildkite::DependsOn::DependsOnList(
-                    ::rust_buildkite::DependsOnList(vec![
-                        #(::rust_buildkite::DependsOnListItem::String(#deps.to_string())),*
-                    ])
-                )))
-            }
-        } else {
-            quote! {}
-        };
-
-        let async_tokens = if self.async_trigger {
-            quote! { .async_(Some(true)) }
-        } else {
-            quote! {}
-        };
-
-        let build_tokens = if let Some(build) = &self.build {
-            let branch_tokens = if let Some(b) = &build.branch {
-                quote! { .branch(#b.to_string()) }
-            } else {
-                quote! {}
-            };
-            let commit_tokens = if let Some(c) = &build.commit {
-                quote! { .commit(#c.to_string()) }
-            } else {
-                quote! {}
-            };
-            let message_tokens = if let Some(m) = &build.message {
-                quote! { .message(#m.to_string()) }
-            } else {
-                quote! {}
-            };
-            let env_tokens = if !build.env.is_empty() {
-                let env_inserts: Vec<TokenStream2> = build.env.iter().map(|(k, v)| {
-                    quote! { __build_env.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(#v.to_string())); }
-                }).collect();
-                quote! {
-                    .env({
-                        let mut __build_env = ::rust_buildkite::serde_json::Map::new();
-                        #(#env_inserts)*
-                        Some(::rust_buildkite::Env(__build_env))
-                    })
-                }
-            } else {
-                quote! {}
-            };
-            let meta_data_tokens = if !build.meta_data.is_empty() {
-                let md_inserts: Vec<TokenStream2> = build.meta_data.iter().map(|(k, v)| {
-                    quote! { __build_meta.insert(#k.to_string(), ::rust_buildkite::serde_json::Value::String(#v.to_string())); }
-                }).collect();
-                quote! {
-                    .meta_data({
-                        let mut __build_meta = ::rust_buildkite::serde_json::Map::new();
-                        #(#md_inserts)*
-                        __build_meta
-                    })
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                .build(Some(
-                    ::rust_buildkite::TriggerStepBuild::builder()
-                        #branch_tokens
-                        #commit_tokens
-                        #message_tokens
-                        #env_tokens
-                        #meta_data_tokens
-                        .try_into()
-                        .expect("build config construction failed")
-                ))
-            }
-        } else {
-            quote! {}
-        };
-
-        let branches_tokens = if !self.branches.is_empty() {
-            let branches = &self.branches;
-            quote! {
-                .branches(Some(::rust_buildkite::Branches::Array(vec![
-                    #(#branches.to_string()),*
-                ])))
-            }
-        } else {
-            quote! {}
-        };
-
-        let if_tokens = if let Some(condition) = &self.if_condition {
-            quote! { .if_(Some(::rust_buildkite::If(#condition.to_string()))) }
-        } else {
-            quote! {}
-        };
-
-        let skip_tokens = match &self.skip {
-            Some(SkipValue::Bool(true)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(true))) }
-            }
-            Some(SkipValue::Bool(false)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::Boolean(false))) }
-            }
-            Some(SkipValue::Reason(reason)) => {
-                quote! { .skip(Some(::rust_buildkite::Skip::String(#reason.parse().expect("invalid skip reason")))) }
-            }
-            None => quote! {},
-        };
-
-        let soft_fail_tokens = if self.soft_fail {
-            quote! { .soft_fail(Some(::rust_buildkite::SoftFail::Boolean(true))) }
-        } else {
-            quote! {}
-        };
-
-        let allow_dependency_failure_tokens = if self.allow_dependency_failure {
-            quote! { .allow_dependency_failure(Some(::rust_buildkite::AllowDependencyFailure(true))) }
-        } else {
-            quote! {}
-        };
-
-        quote! {
-            ::rust_buildkite::GroupStepsItem::TriggerStep(
-                ::rust_buildkite::TriggerStep::builder()
-                    .trigger(#pipeline.to_string())
-                    #label_tokens
-                    #key_tokens
-                    #depends_on_tokens
-                    #async_tokens
-                    #build_tokens
-                    #branches_tokens
-                    #if_tokens
-                    #skip_tokens
-                    #soft_fail_tokens
-                    #allow_dependency_failure_tokens
-                    .try_into()
-                    .expect("trigger step construction failed")
-            )
-        }
+        let step = self.to_trigger_step_tokens();
+        quote! { ::rust_buildkite::GroupStepsItem::TriggerStep(#step) }
     }
 }
 

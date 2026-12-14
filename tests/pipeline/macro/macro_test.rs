@@ -1073,6 +1073,24 @@ mod fluent {
     }
 
     #[test]
+    fn group_with_async_trigger() {
+        let pipeline = pipeline! {
+            steps: [
+                group("Deploy").steps([
+                    trigger("deploy")
+                        .label("Async deploy")
+                        .r#async()
+                ])
+            ]
+        };
+
+        let yaml = serde_yaml::to_string(&pipeline).unwrap();
+        assert!(yaml.contains("group: Deploy"));
+        assert!(yaml.contains("trigger: deploy"));
+        assert!(yaml.contains("async: true"));
+    }
+
+    #[test]
     fn trigger_comprehensive() {
         let pipeline = pipeline! {
             steps: [

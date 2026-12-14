@@ -50,6 +50,32 @@ use crate::pipeline::{PipelineDef, SingleFieldDef, SingleStepDef, StepsFragmentD
 #[cfg(feature = "bazel")]
 use crate::step_def::StepDef;
 
+fn allow_internal_json(tokens: TokenStream2) -> TokenStream {
+    quote! {
+        {
+            #[allow(clippy::disallowed_types, clippy::disallowed_macros)]
+            {
+                #tokens
+            }
+        }
+    }
+    .into()
+}
+
+fn expand_json_macro<T: Parse>(
+    input: TokenStream,
+    generate: impl FnOnce(&T) -> Result<TokenStream2>,
+) -> TokenStream {
+    let parsed = match syn::parse::<T>(input) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.to_compile_error().into(),
+    };
+    match generate(&parsed) {
+        Ok(tokens) => allow_internal_json(tokens),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 /// A declarative macro for building type-safe Buildkite pipelines.
 ///
 /// # Example
@@ -88,32 +114,6 @@ use crate::step_def::StepDef;
 ///     steps: [command(cmd!("echo hello"))]
 /// };
 /// ```
-fn allow_internal_json(tokens: TokenStream2) -> TokenStream {
-    quote! {
-        {
-            #[allow(clippy::disallowed_types, clippy::disallowed_macros)]
-            {
-                #tokens
-            }
-        }
-    }
-    .into()
-}
-
-fn expand_json_macro<T: Parse>(
-    input: TokenStream,
-    generate: impl FnOnce(&T) -> Result<TokenStream2>,
-) -> TokenStream {
-    let parsed = match syn::parse::<T>(input) {
-        Ok(parsed) => parsed,
-        Err(err) => return err.to_compile_error().into(),
-    };
-    match generate(&parsed) {
-        Ok(tokens) => allow_internal_json(tokens),
-        Err(err) => err.to_compile_error().into(),
-    }
-}
-
 #[proc_macro]
 pub fn pipeline(input: TokenStream) -> TokenStream {
     expand_json_macro(input, PipelineDef::generate)
