@@ -106,6 +106,38 @@ fn main() {
 
 See the [api_examples](examples/api/) directory for additional examples on usage of the API client, and [pipeline_examples](examples/pipeline/) for example usage of the Pipeline definition code generated from the Buildkite Json Schema.
 
+### Conditional and repeated commands in one job
+
+Inside `commands: [...]`, use Rust `if`, `else if`, `else` and `for` to select and repeat
+commands without creating extra steps. The generator expands these blocks in order
+into an ordinary list of command strings. All branches are checked at compile time.
+
+```rust
+use rust_buildkite::pipeline;
+
+let benchmark = std::env::var_os("RUN_BENCHMARKS").is_some();
+let pipeline = pipeline! {
+    allowed_commands: ["bazel"],
+    steps: [command {
+        label: "Linux",
+        commands: [
+            bazel_test! { target_patterns: "//..." },
+            if benchmark {
+                bazel_build! { target_patterns: "//:app" },
+                for target in ["//bench:parse", "//bench:render"] {
+                    bazel_run! { target_patterns: runtime!(target), args: ["--bench"] }
+                }
+            }
+        ]
+    }]
+};
+```
+
+The example requires the `bazel` feature. In a command list, `bazel_test! { ... }`
+and `bazel_test { ... }` are equivalent and both inherit pipeline-level flags.
+Shell commands, `runtime!(...)` and `..spread` also work inside these blocks.
+Use a step-level `if` if the entire job should be omitted.
+
 ### Share a changed-file filter across jobs
 
 Use a command preset to declare a filter once. In the object form of `if_changed`,

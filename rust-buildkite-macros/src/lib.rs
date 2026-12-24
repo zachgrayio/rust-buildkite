@@ -21,6 +21,7 @@
 mod bazel;
 mod buildkite_conditional;
 mod cmd;
+mod command_list;
 mod cron;
 #[cfg(feature = "bazel")]
 mod debug;
@@ -246,7 +247,7 @@ fn expand_structured_bazel_macro(input: TokenStream, verb: &str) -> TokenStream 
     };
     match syn::parse::Parser::parse(parser, input) {
         Ok((cmd_val, bep_index)) => cmd_val
-            .to_bazel_tokens_with_validation(bep_index, BazelCodegenConfig::DEFAULT)
+            .to_bazel_tokens_with_validation(quote!(#bep_index), BazelCodegenConfig::DEFAULT)
             .into(),
         Err(err) => err.to_compile_error().into(),
     }
