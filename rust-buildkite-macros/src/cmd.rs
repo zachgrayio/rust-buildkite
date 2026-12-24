@@ -152,20 +152,6 @@ impl BazelArgItem {
 #[cfg(feature = "bazel")]
 pub(crate) const BAZEL_INVOCATION_ID_FLAG: &str = "--invocation_id=$$BUILDKITE_JOB_ID";
 
-#[cfg(feature = "bazel")]
-pub(crate) fn bazel_bep_file_flag(cmd_idx: usize) -> String {
-    format!(
-        "--build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-{cmd_idx}.pb"
-    )
-}
-
-#[cfg(feature = "bazel")]
-pub(crate) fn bazel_execlog_file_flag(cmd_idx: usize) -> String {
-    format!(
-        "--execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-{cmd_idx}.log"
-    )
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct BazelCodegenConfig {
     pub(crate) use_buildkite_job_invocation_id: bool,
@@ -227,38 +213,37 @@ pub(crate) fn verb_executes_actions(verb: &str) -> bool {
 }
 
 #[cfg(feature = "bazel")]
-pub(crate) fn bazel_runtime_flag_suffix(
+// A command's final position is only known at generation time after expanding
+// conditional branches, loops and spreads. Only interpolate our own flag text.
+fn bazel_runtime_flag_suffix(
     verb: &str,
     config: BazelCodegenConfig,
-    cmd_idx: usize,
-) -> String {
+    index: &TokenStream2,
+) -> Option<TokenStream2> {
     if !verb_supports_bep_capture(verb) {
-        return String::new();
+        return None;
     }
-    let mut parts: Vec<String> = Vec::with_capacity(3);
+    let mut flags = Vec::new();
     if config.use_buildkite_job_invocation_id {
-        parts.push(BAZEL_INVOCATION_ID_FLAG.to_string());
+        flags.push(BAZEL_INVOCATION_ID_FLAG);
     }
     if config.set_build_event_binary_file_path {
-        parts.push(bazel_bep_file_flag(cmd_idx));
+        flags.push(
+            "--build_event_binary_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/bep-{0}.pb",
+        );
     }
     if config.set_execution_log_compact_file_path && verb_executes_actions(verb) {
-        parts.push(bazel_execlog_file_flag(cmd_idx));
+        flags.push("--execution_log_compact_file=$$BUILDKITE_BUILD_PATH/bep/$$BUILDKITE_JOB_ID/exec-{0}.log");
     }
-    parts.join(" ")
-}
-
-#[cfg(feature = "bazel")]
-pub(crate) fn inject_before_arg_separator(cmd: &str, injected: &str) -> String {
-    let tokens: Vec<&str> = cmd.split_whitespace().collect();
-    match tokens.iter().position(|t| *t == "--") {
-        None => format!("{} {}", cmd, injected),
-        Some(pos) => {
-            let pre = tokens[..pos].join(" ");
-            let post = tokens[pos..].join(" ");
-            format!("{} {} {}", pre, injected, post)
-        }
+    if flags.is_empty() {
+        return None;
     }
+    let template = flags.join(" ");
+    Some(if template.contains("{0}") {
+        quote! { format!(#template, #index) }
+    } else {
+        quote! { #template.to_string() }
+    })
 }
 
 #[derive(Clone)]
@@ -445,22 +430,32 @@ impl CommandValue {
     #[cfg(feature = "bazel")]
     pub(crate) fn to_bazel_tokens_with_validation(
         &self,
-        cmd_idx: usize,
+        position: TokenStream2,
         bazel_config: BazelCodegenConfig,
     ) -> TokenStream2 {
         match &self.0 {
             CommandSource::Bazel(bazel) => {
                 let verb = &bazel.verb;
                 let effective = bazel.bep_overrides.apply(bazel_config);
-                let bep_suffix = bazel_runtime_flag_suffix(verb, effective, cmd_idx);
-                let cmd_string = if bep_suffix.is_empty() {
-                    format!("bazel {}", bazel.command)
-                } else {
-                    format!(
-                        "bazel {}",
-                        inject_before_arg_separator(&bazel.command, &bep_suffix)
-                    )
-                };
+                let cmd_string =
+                    if let Some(suffix) = bazel_runtime_flag_suffix(verb, effective, &position) {
+                        let words: Vec<_> = bazel.command.split_whitespace().collect();
+                        let split = words
+                            .iter()
+                            .position(|word| *word == "--")
+                            .unwrap_or(words.len());
+                        let (before, after) = words.split_at(split);
+                        let before = before.join(" ");
+                        let after = if after.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", after.join(" "))
+                        };
+                        quote! { format!("bazel {} {}{}", #before, #suffix, #after) }
+                    } else {
+                        let cmd = format!("bazel {}", bazel.command);
+                        quote! { #cmd.to_string() }
+                    };
                 let command = &bazel.command;
 
                 let args: Vec<&str> = command.split_whitespace().collect();
@@ -475,13 +470,13 @@ impl CommandValue {
                 let flags_str = flags.join(" ");
 
                 let base = if targets_str.is_empty() && flags_str.is_empty() {
-                    quote! { #cmd_string.to_string() }
+                    quote! { #cmd_string }
                 } else {
                     quote! {
                         {
                             ::rust_buildkite::validation::validate_targets(#targets_str);
                             ::rust_buildkite::validation::validate_flags_str(#verb, #flags_str);
-                            #cmd_string.to_string()
+                            #cmd_string
                         }
                     }
                 };
@@ -504,11 +499,12 @@ impl CommandValue {
             } => {
                 let verb = base_cmd.trim();
                 let effective = bep_overrides.apply(bazel_config);
-                let flags_var = format!("__flags_{}", cmd_idx);
-                let target_var = format!("__target_{}", cmd_idx);
+                // Each invocation is scoped to its own generated block.
+                let flags_var = "__flags";
+                let target_var = "__target";
 
                 let (flags_validation, flags_tokens) = if !dynamic_flags.is_empty() {
-                    let flags_ident = syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
+                    let flags_ident = syn::Ident::new(flags_var, proc_macro2::Span::call_site());
                     let base_push = match flags {
                         Some(dv) => {
                             let inner = dv.to_tokens();
@@ -566,12 +562,12 @@ impl CommandValue {
                 } else {
                     match flags {
                         Some(dv) if extra_flags.is_empty() => {
-                            dv.to_tokens_with_flags_validation(verb, &flags_var)
+                            dv.to_tokens_with_flags_validation(verb, flags_var)
                         }
                         Some(dv) => {
                             let extra_joined = extra_flags.join(" ");
                             let flags_ident =
-                                syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
+                                syn::Ident::new(flags_var, proc_macro2::Span::call_site());
                             let inner = dv.to_tokens();
                             let validation = quote! {
                                 let #flags_ident = {
@@ -590,7 +586,7 @@ impl CommandValue {
                         None if !extra_flags.is_empty() => {
                             let joined = extra_flags.join(" ");
                             let flags_ident =
-                                syn::Ident::new(&flags_var, proc_macro2::Span::call_site());
+                                syn::Ident::new(flags_var, proc_macro2::Span::call_site());
                             let validation = quote! {
                                 let #flags_ident = {
                                     let __val: String = #joined.to_string();
@@ -608,7 +604,7 @@ impl CommandValue {
                     Some(dv) if verb == "query" => {
                         let inner = dv.to_tokens();
                         let target_ident =
-                            syn::Ident::new(&target_var, proc_macro2::Span::call_site());
+                            syn::Ident::new(target_var, proc_macro2::Span::call_site());
                         (
                             quote! {
                                 let #target_ident = ::rust_buildkite::cmd_env::quote_buildkite_arg(
@@ -621,7 +617,7 @@ impl CommandValue {
                     Some(dv) if !*validate_targets => {
                         let inner = dv.to_tokens();
                         let target_ident =
-                            syn::Ident::new(&target_var, proc_macro2::Span::call_site());
+                            syn::Ident::new(target_var, proc_macro2::Span::call_site());
                         (
                             quote! {
                                 let #target_ident: String = (#inner).to_string();
@@ -629,7 +625,7 @@ impl CommandValue {
                             quote! { #target_ident },
                         )
                     }
-                    Some(dv) => dv.to_tokens_with_target_validation(&target_var),
+                    Some(dv) => dv.to_tokens_with_target_validation(target_var),
                     None => (quote! {}, quote! { "" }),
                 };
 
@@ -688,23 +684,22 @@ impl CommandValue {
                     }
                 };
 
-                let args_var = syn::Ident::new(
-                    &format!("__args_{}", cmd_idx),
-                    proc_macro2::Span::call_site(),
-                );
+                let args_var = syn::Ident::new("__args", proc_macro2::Span::mixed_site());
                 let startup_joined = startup_flags.join(" ");
-                let bep_suffix = bazel_runtime_flag_suffix(verb, effective, cmd_idx);
+                let bep_suffix = bazel_runtime_flag_suffix(verb, effective, &position)
+                    .unwrap_or_else(|| quote!(String::new()));
                 let base = quote! {
                     {
                         #flags_validation
                         #target_validation
                         let #args_var = #args_tokens;
+                        let __capture = #bep_suffix;
                         let __parts: [&str; 7] = [
                             "bazel",
                             #startup_joined,
                             #verb,
                             (#flags_tokens).as_ref(),
-                            #bep_suffix,
+                            __capture.as_str(),
                             (#target_tokens).as_ref(),
                             #args_var.as_str(),
                         ];

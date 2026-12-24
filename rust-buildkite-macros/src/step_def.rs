@@ -10,7 +10,6 @@ use crate::buildkite_conditional;
 #[cfg(feature = "bazel")]
 use crate::cmd::{
     BazelArgItem, BazelBepOverrides, BazelExpr, BazelFlagItem, BazelMacroInput, CmdEnvSpec,
-    CommandSource,
 };
 use crate::cmd::{BazelCodegenConfig, CmdExpr, CmdMacroInput, CommandValue};
 use crate::env::strip_raw_ident;
@@ -641,12 +640,11 @@ impl StepDef {
                     } else {
                         let cmds_content;
                         bracketed!(cmds_content in content);
-                        while !cmds_content.is_empty() {
+                        step.commands.parse_entries(&cmds_content, &|cmds_content| {
                             if cmds_content.peek(Token![..]) {
                                 let dots: Token![..] = cmds_content.parse()?;
                                 let expr: syn::Expr = cmds_content.parse()?;
-                                step.commands
-                                    .push(CommandValue::from_spread(expr, dots.spans[0]));
+                                Ok(CommandValue::from_spread(expr, dots.spans[0]))
                             } else if cmds_content.peek(Ident) {
                                 let ident: Ident = cmds_content.parse()?;
                                 let ident_str = ident.to_string();
@@ -658,7 +656,7 @@ impl StepDef {
                                         let parsed: CmdMacroInput = cmd_content.parse()?;
                                         let cmd_expr = CmdExpr::from_lit_str(&parsed.command)?
                                             .with_env(parsed.env);
-                                        step.commands.push(CommandValue::from_cmd(cmd_expr));
+                                        Ok(CommandValue::from_cmd(cmd_expr))
                                     } else {
                                         #[cfg(feature = "bazel")]
                                         {
@@ -671,15 +669,14 @@ impl StepDef {
                                                 &parsed.custom_verbs,
                                             )?
                                             .with_env(parsed.env);
-                                            step.commands
-                                                .push(CommandValue::from_bazel(bazel_expr));
+                                            Ok(CommandValue::from_bazel(bazel_expr))
                                         }
                                         #[cfg(not(feature = "bazel"))]
                                         {
-                                            return Err(Error::new(
+                                            Err(Error::new(
                                                 ident.span(),
                                                 "bazel! requires the 'bazel' feature",
-                                            ));
+                                            ))
                                         }
                                     }
                                 } else if ident_str == "runtime" {
@@ -687,49 +684,45 @@ impl StepDef {
                                     let rt_content;
                                     syn::parenthesized!(rt_content in cmds_content);
                                     let expr: syn::Expr = rt_content.parse()?;
-                                    step.commands.push(CommandValue::from_runtime(expr));
+                                    Ok(CommandValue::from_runtime(expr))
                                 } else if ident_str.starts_with("bazel_")
                                     || ident_str == "bazel_command"
                                 {
                                     #[cfg(feature = "bazel")]
                                     {
-                                        let cmd_value = Self::parse_structured_bazel_in_commands(
-                                            &cmds_content,
+                                        Self::parse_structured_bazel_in_commands(
+                                            cmds_content,
                                             &ident,
                                             ident.span(),
                                             validate_targets,
                                             dry_run,
                                             pipeline_custom_verbs,
                                             &step_custom_verbs,
-                                        )?;
-                                        step.commands.push(cmd_value);
+                                        )
                                     }
                                     #[cfg(not(feature = "bazel"))]
                                     {
-                                        return Err(Error::new(
+                                        Err(Error::new(
                                             ident.span(),
                                             "bazel_* commands require the 'bazel' feature. Add `features = [\"bazel\"]` to your dependency.",
-                                        ));
+                                        ))
                                     }
                                 } else {
-                                    return Err(Error::new(
+                                    Err(Error::new(
                                         ident.span(),
                                         format!(
-                                            "expected cmd!(\"...\"), bazel!(\"...\"), runtime!(...), or bazel_* {{ ... }}, got '{}'",
+                                            "expected if, for, cmd!(\"...\"), bazel!(\"...\"), runtime!(...), or bazel_* {{ ... }}, got '{}'",
                                             ident_str
                                         ),
-                                    ));
+                                    ))
                                 }
                             } else {
-                                return Err(Error::new(
+                                Err(Error::new(
                                     cmds_content.span(),
-                                    "expected cmd!(\"...\"), bazel!(\"...\"), runtime!(...), or bazel_* {{ ... }} in commands array",
-                                ));
+                                    "expected if, for, cmd!(\"...\"), bazel!(\"...\"), runtime!(...), or bazel_* { ... } in commands array",
+                                ))
                             }
-                            if cmds_content.peek(Token![,]) {
-                                cmds_content.parse::<Token![,]>()?;
-                            }
-                        }
+                        })?;
                     }
                 }
                 "label" => {
@@ -950,45 +943,7 @@ impl StepDef {
             ));
         }
 
-        #[cfg(feature = "bazel")]
-        Self::default_off_invocation_id_for_multi_bazel_steps(&mut step.commands);
-
         Ok(StepDef::Command(step))
-    }
-
-    #[cfg(feature = "bazel")]
-    fn default_off_invocation_id_for_multi_bazel_steps(commands: &mut [CommandValue]) {
-        let bazel_count = commands
-            .iter()
-            .filter(|c| {
-                matches!(
-                    &c.0,
-                    CommandSource::Bazel(_) | CommandSource::DynamicBazel { .. }
-                )
-            })
-            .count();
-        if bazel_count <= 1 {
-            return;
-        }
-        for cmd in commands.iter_mut() {
-            match &mut cmd.0 {
-                CommandSource::Bazel(bazel) => {
-                    if bazel
-                        .bep_overrides
-                        .use_buildkite_job_invocation_id
-                        .is_none()
-                    {
-                        bazel.bep_overrides.use_buildkite_job_invocation_id = Some(false);
-                    }
-                }
-                CommandSource::DynamicBazel { bep_overrides, .. }
-                    if bep_overrides.use_buildkite_job_invocation_id.is_none() =>
-                {
-                    bep_overrides.use_buildkite_job_invocation_id = Some(false);
-                }
-                _ => {}
-            }
-        }
     }
 
     #[cfg(feature = "bazel")]
@@ -1498,6 +1453,10 @@ impl StepDef {
             ));
         };
 
+        // Accept the standalone macro spelling inside commands as well.
+        if cmds_content.peek(Token![!]) {
+            cmds_content.parse::<Token![!]>()?;
+        }
         let cmd_content;
         braced!(cmd_content in cmds_content);
 

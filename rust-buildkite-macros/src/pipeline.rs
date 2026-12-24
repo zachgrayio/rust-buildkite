@@ -1501,7 +1501,7 @@ impl PipelineDef {
                 step_allowed.insert(name.clone());
             }
 
-            for cmd_value in &cmd_step.commands {
+            for cmd_value in cmd_step.commands.leaves() {
                 let span = cmd_value.span();
                 let undefined_vars = cmd_value.get_undefined_vars();
 
@@ -1537,7 +1537,7 @@ impl PipelineDef {
             for (name, _) in &cmd_step.env {
                 step_allowed.insert(name.clone());
             }
-            for cmd_value in &cmd_step.commands {
+            for cmd_value in cmd_step.commands.leaves() {
                 for var in cmd_value.get_undefined_vars() {
                     if !step_allowed.contains(var) {
                         used.insert(var.clone());

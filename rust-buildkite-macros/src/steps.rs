@@ -4,7 +4,8 @@ use syn::LitStr;
 
 #[cfg(feature = "bazel")]
 use crate::cmd::BazelExpr;
-use crate::cmd::{BazelCodegenConfig, CmdExpr, CommandSource, CommandValue};
+use crate::cmd::{BazelCodegenConfig, CmdExpr, CommandValue};
+use crate::command_list::CommandList;
 use crate::fields::{
     ArtifactPathEntry, CacheConfig, ConcurrencyValue, DependsOnEntry, FieldDef, RetryConfig,
     SkipValue, SoftFailDef, TimeoutValue,
@@ -89,7 +90,7 @@ impl WaitStepDef {
 
 #[derive(Default)]
 pub(crate) struct CommandStepDef {
-    pub(crate) commands: Vec<CommandValue>,
+    pub(crate) commands: CommandList,
     pub(crate) runtime_commands: Option<syn::Expr>,
     pub(crate) label: Option<syn::Expr>,
     pub(crate) key: Option<KeyValue>,
@@ -127,7 +128,7 @@ pub(crate) struct CommandStepDef {
 impl CommandStepDef {
     pub(crate) fn new_with_cmd(cmd_expr: CmdExpr) -> Self {
         Self {
-            commands: vec![CommandValue::from_cmd(cmd_expr)],
+            commands: CommandList::single(CommandValue::from_cmd(cmd_expr)),
             ..Self::default()
         }
     }
@@ -135,7 +136,7 @@ impl CommandStepDef {
     #[cfg(feature = "bazel")]
     pub(crate) fn new_with_bazel(bazel_expr: BazelExpr) -> Self {
         Self {
-            commands: vec![CommandValue::from_bazel(bazel_expr)],
+            commands: CommandList::single(CommandValue::from_bazel(bazel_expr)),
             ..Self::default()
         }
     }
@@ -146,7 +147,8 @@ impl CommandStepDef {
 
     pub(crate) fn get_command_names(&self) -> Vec<(String, proc_macro2::Span)> {
         self.commands
-            .iter()
+            .leaves()
+            .into_iter()
             .filter_map(|cv| {
                 let name = cv.get_command_name();
                 if name.is_empty() {
@@ -173,70 +175,7 @@ impl CommandStepDef {
                 )))
             };
         }
-        assert!(!self.commands.is_empty(), "commands must not be empty");
-
-        let has_spread = self
-            .commands
-            .iter()
-            .any(|c| matches!(&c.0, CommandSource::Spread(..)));
-        if has_spread {
-            let pushes: Vec<TokenStream2> = self
-                .commands
-                .iter()
-                .enumerate()
-                .map(|(_idx, cmd_value)| {
-                    if let CommandSource::Spread(expr, _) = &cmd_value.0 {
-                        return quote! {
-                            __cmds.extend((#expr).into_iter().map(|__c| __c.to_string()));
-                        };
-                    }
-                    #[cfg(feature = "bazel")]
-                    if matches!(
-                        &cmd_value.0,
-                        CommandSource::Bazel(_) | CommandSource::DynamicBazel { .. }
-                    ) {
-                        let tok = cmd_value.to_bazel_tokens_with_validation(_idx, bazel_config);
-                        return quote! { __cmds.push(#tok); };
-                    }
-                    let tok = cmd_value.to_shell_tokens_with_validation();
-                    quote! { __cmds.push(#tok); }
-                })
-                .collect();
-            return quote! {
-                .commands(Some(::rust_buildkite::CommandStepCommand::Array({
-                    let mut __cmds: ::std::vec::Vec<::std::string::String> = ::std::vec::Vec::new();
-                    #(#pushes)*
-                    __cmds
-                })))
-            };
-        }
-
-        let cmd_token_list: Vec<TokenStream2> = self
-            .commands
-            .iter()
-            .enumerate()
-            .map(|(_idx, cmd_value)| {
-                #[cfg(feature = "bazel")]
-                if matches!(
-                    &cmd_value.0,
-                    CommandSource::Bazel(_) | CommandSource::DynamicBazel { .. }
-                ) {
-                    return cmd_value.to_bazel_tokens_with_validation(_idx, bazel_config);
-                }
-                cmd_value.to_shell_tokens_with_validation()
-            })
-            .collect();
-
-        if cmd_token_list.len() == 1 {
-            let cmd = &cmd_token_list[0];
-            quote! { .command(Some(::rust_buildkite::CommandStepCommand::String(#cmd))) }
-        } else {
-            quote! {
-                .commands(Some(::rust_buildkite::CommandStepCommand::Array(vec![
-                    #(#cmd_token_list),*
-                ])))
-            }
-        }
+        self.commands.tokens(bazel_config)
     }
 
     pub(crate) fn depends_on_tokens(&self) -> TokenStream2 {
