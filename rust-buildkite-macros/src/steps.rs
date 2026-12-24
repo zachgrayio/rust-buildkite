@@ -111,8 +111,7 @@ pub(crate) struct CommandStepDef {
     /// needs the agent's own Docker daemon, say — cannot run inside the default `docker`
     /// plugin, and nothing else in the macro can express that.
     pub(crate) no_default_plugins: bool,
-    /// Name of a `presets:` entry whose `env`, `cache` and `timeout_in_minutes` this
-    /// step inherits, with its own attributes winning.
+    /// Name of a `presets:` entry. Explicit step fields override the preset.
     pub(crate) preset: Option<LitStr>,
     /// Glob(s) that skip this step when no changed file matches; agent-applied at upload.
     pub(crate) if_changed: Option<IfChangedValue>,

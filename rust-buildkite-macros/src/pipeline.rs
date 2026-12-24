@@ -15,7 +15,7 @@ use crate::env::{
 use crate::fields::{CacheConfig, FieldDef, TimeoutValue};
 use crate::step_def::StepDef;
 use crate::steps::CommandStepDef;
-use crate::value::{DynamicValue, NestedValue, PluginConfigValue};
+use crate::value::{DynamicValue, IfChangedValue, NestedValue, PluginConfigValue};
 
 pub(crate) struct SingleFieldDef(pub(crate) FieldDef);
 
@@ -902,11 +902,7 @@ impl PipelineDef {
 
         // Resolution happens after the whole body is parsed, so `presets:` may be
         // declared before or after the `steps:` that reference it.
-        for step in &mut steps {
-            if let StepDef::Command(command) = step {
-                resolve_preset(command, &presets)?;
-            }
-        }
+        resolve_presets(&mut steps, &presets)?;
         let crons = cron::UnparsedCron::parse_all(crons, &custom_verbs)?;
         Ok(PipelineDef {
             allowed_commands,
@@ -934,13 +930,13 @@ impl PipelineDef {
 /// Reusable per-step defaults, declared once at pipeline level and referenced by name from
 /// a `command` step with `preset: "name"`.
 ///
-/// A step's own attributes win: `env` merges key-wise (the step's value wins), and `cache`
-/// / `timeout_in_minutes` are taken from the preset only when the step omits them.
+/// A step's own attributes win. `env` merges key-wise; other fields are inherited whole.
 #[derive(Clone, Default)]
 pub(crate) struct PresetDef {
     pub(crate) env: Vec<(String, DynamicValue)>,
     pub(crate) cache: Option<CacheConfig>,
     pub(crate) timeout_in_minutes: Option<syn::LitInt>,
+    pub(crate) if_changed: Option<IfChangedValue>,
 }
 
 impl PresetDef {
@@ -964,12 +960,13 @@ impl PresetDef {
                     }
                 }
                 "cache" => preset.cache = Some(CacheConfig::parse(input)?),
+                "if_changed" => preset.if_changed = Some(IfChangedValue::parse(input)?),
                 "timeout_in_minutes" => preset.timeout_in_minutes = Some(input.parse()?),
                 other => {
                     return Err(Error::new(
                         key.span(),
                         format!(
-                            "unknown preset field `{other}`; expected `env`, `cache` or `timeout_in_minutes`"
+                            "unknown preset field `{other}`; expected `env`, `cache`, `if_changed` or `timeout_in_minutes`"
                         ),
                     ));
                 }
@@ -982,7 +979,30 @@ impl PresetDef {
     }
 }
 
-pub(crate) fn resolve_preset(
+fn resolve_presets(
+    steps: &mut [StepDef],
+    presets: &std::collections::HashMap<String, PresetDef>,
+) -> Result<()> {
+    for step in steps {
+        match step {
+            StepDef::Command(command) => resolve_preset(command, presets)?,
+            StepDef::Group(group) => resolve_presets(&mut group.steps, presets)?,
+            StepDef::Conditional {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                resolve_presets(then_steps, presets)?;
+                resolve_presets(else_steps, presets)?;
+            }
+            StepDef::ForLoop { body, .. } => resolve_presets(body, presets)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn resolve_preset(
     step: &mut CommandStepDef,
     presets: &std::collections::HashMap<String, PresetDef>,
 ) -> Result<()> {
@@ -1001,6 +1021,9 @@ pub(crate) fn resolve_preset(
             ),
         ));
     };
+    if step.if_changed.is_none() {
+        step.if_changed = preset.if_changed.clone();
+    }
     if step.cache.is_none() {
         step.cache = preset.cache.clone();
     }

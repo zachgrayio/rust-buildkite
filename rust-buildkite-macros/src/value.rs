@@ -487,6 +487,8 @@ impl KeyValue {
 pub(crate) enum IfChangedValue {
     Globs(Vec<String>),
     Rules {
+        // Generator-side guard, not a field in the uploaded Buildkite schema.
+        when: Option<Box<syn::Expr>>,
         include: Vec<String>,
         exclude: Vec<String>,
     },
@@ -502,19 +504,29 @@ impl IfChangedValue {
         if input.peek(syn::token::Brace) {
             let content;
             braced!(content in input);
+            let mut when = None;
             let mut include = None;
             let mut exclude = Vec::new();
             while !content.is_empty() {
                 let key: Ident = content.parse()?;
                 content.parse::<Token![:]>()?;
                 match key.to_string().as_str() {
+                    "when" => {
+                        if when.is_some() {
+                            return Err(Error::new(
+                                key.span(),
+                                "duplicate if_changed guard `when`",
+                            ));
+                        }
+                        when = Some(content.parse()?);
+                    }
                     "include" => include = Some(glob_list(&content)?),
                     "exclude" => exclude = glob_list(&content)?,
                     other => {
                         return Err(Error::new(
                             key.span(),
                             format!(
-                                "unknown if_changed field `{other}`; expected `include` or `exclude`"
+                                "unknown if_changed field `{other}`; expected `include`, `exclude` or `when`"
                             ),
                         ));
                     }
@@ -529,7 +541,11 @@ impl IfChangedValue {
                     "if_changed needs an `include` pattern",
                 ));
             };
-            return Ok(Self::Rules { include, exclude });
+            return Ok(Self::Rules {
+                when,
+                include,
+                exclude,
+            });
         }
         Ok(Self::Globs(glob_list(input)?))
     }
@@ -567,14 +583,22 @@ pub(crate) fn if_changed_tokens(value: &Option<IfChangedValue>) -> TokenStream2 
         IfChangedValue::Globs(globs) => {
             quote! { ::rust_buildkite::IfChanged::Array(vec![ #( #globs.to_string() ),* ]) }
         }
-        IfChangedValue::Rules { include, exclude } => {
+        IfChangedValue::Rules {
+            when,
+            include,
+            exclude,
+        } => {
             let include_tokens = quote! { ::rust_buildkite::IfChangedObjectInclude::Array(vec![ #( #include.to_string() ),* ]) };
             let exclude_tokens = if exclude.is_empty() {
                 quote! { None }
             } else {
                 quote! { Some(::rust_buildkite::IfChangedObjectExclude::Array(vec![ #( #exclude.to_string() ),* ])) }
             };
-            quote! { ::rust_buildkite::IfChanged::Object { include: #include_tokens, exclude: #exclude_tokens } }
+            let rule = quote! { ::rust_buildkite::IfChanged::Object { include: #include_tokens, exclude: #exclude_tokens } };
+            if let Some(guard) = when {
+                return quote! { .if_changed(if #guard { Some(#rule) } else { None }) };
+            }
+            rule
         }
     };
     quote! { .if_changed(Some(#tokens)) }

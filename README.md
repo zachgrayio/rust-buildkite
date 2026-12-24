@@ -106,6 +106,35 @@ fn main() {
 
 See the [api_examples](examples/api/) directory for additional examples on usage of the API client, and [pipeline_examples](examples/pipeline/) for example usage of the Pipeline definition code generated from the Buildkite Json Schema.
 
+### Share a changed-file filter across jobs
+
+Use a command preset to declare a filter once. In the object form of `if_changed`,
+`when` is an optional Rust boolean expression evaluated as the pipeline is generated.
+If it is false, the command still runs normally: only the filter is omitted.
+If it is true or absent, the agent evaluates the globs at pipeline upload.
+
+```rust
+use rust_buildkite::pipeline;
+
+let pre_merge = std::env::var("BUILDKITE_BRANCH").is_ok_and(|b| b != "main");
+let pipeline = pipeline! {
+    allowed_commands: ["cargo"],
+    presets: {
+        verification: {
+            if_changed: { when: pre_merge, include: "**", exclude: ["README.md", "docs/**"] }
+        }
+    },
+    steps: [
+        command { preset: "verification", command: cmd!("cargo check") },
+        command { preset: "verification", command: cmd!("cargo test") }
+    ]
+};
+```
+
+A command's own `if_changed` replaces the preset filter, including its guard. The same
+syntax works directly on a command. Presets also apply inside groups, `if`/`else`,
+and `for` blocks.
+
 ## Advanced
 
 ### Pipeline Registration
